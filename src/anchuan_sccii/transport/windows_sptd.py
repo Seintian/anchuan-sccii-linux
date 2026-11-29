@@ -21,8 +21,8 @@ SCSI_IOCTL_DATA_UNSPECIFIED = 2
 SENSE_BUF_LEN = 32
 
 
-class _ScsiPassThroughDirectWithBuffers(ctypes.Structure):
-    """Windows SCSI_PASS_THROUGH_DIRECT + aligned sense buffer."""
+class _ScsiPassThroughDirect(ctypes.Structure):
+    """Windows SCSI_PASS_THROUGH_DIRECT header (44 B on x86, 56 B on x64)."""
 
     _fields_ = [
         ("Length", ctypes.c_ushort),
@@ -38,6 +38,14 @@ class _ScsiPassThroughDirectWithBuffers(ctypes.Structure):
         ("DataBuffer", ctypes.c_void_p),
         ("SenseInfoOffset", ctypes.c_uint32),
         ("Cdb", ctypes.c_ubyte * 16),
+    ]
+
+
+class _ScsiPassThroughDirectWithBuffers(ctypes.Structure):
+    """Windows SCSI_PASS_THROUGH_DIRECT + aligned sense buffer."""
+
+    _fields_ = [
+        ("sptd", _ScsiPassThroughDirect),
         ("Filler", ctypes.c_uint32),
         ("SenseBuf", ctypes.c_ubyte * SENSE_BUF_LEN),
     ]
@@ -100,40 +108,40 @@ class WindowsSptdTransport:
         if not (1 <= len(cdb) <= 16):
             raise TransportError(f"Invalid CDB length: {len(cdb)} (must be 1..16).")
 
-        sptd = _ScsiPassThroughDirectWithBuffers()
-        sptd.Length = _ScsiPassThroughDirectWithBuffers.Filler.offset
-        sptd.CdbLength = len(cdb)
-        sptd.SenseInfoLength = SENSE_BUF_LEN
-        sptd.TimeOutValue = max(1, (timeout_ms + 999) // 1000)
-        sptd.SenseInfoOffset = _ScsiPassThroughDirectWithBuffers.SenseBuf.offset
+        buf = _ScsiPassThroughDirectWithBuffers()
+        buf.sptd.Length = ctypes.sizeof(_ScsiPassThroughDirect)
+        buf.sptd.CdbLength = len(cdb)
+        buf.sptd.SenseInfoLength = SENSE_BUF_LEN
+        buf.sptd.TimeOutValue = max(1, (timeout_ms + 999) // 1000)
+        buf.sptd.SenseInfoOffset = _ScsiPassThroughDirectWithBuffers.SenseBuf.offset
 
         for i, b in enumerate(cdb):
-            sptd.Cdb[i] = b
+            buf.sptd.Cdb[i] = b
 
         if direction == DataDirection.OUT and data_out:
-            sptd.DataIn = SCSI_IOCTL_DATA_OUT
+            buf.sptd.DataIn = SCSI_IOCTL_DATA_OUT
             data_buf = ctypes.create_string_buffer(data_out, len(data_out))
-            sptd.DataTransferLength = len(data_out)
-            sptd.DataBuffer = ctypes.addressof(data_buf)
+            buf.sptd.DataTransferLength = len(data_out)
+            buf.sptd.DataBuffer = ctypes.addressof(data_buf)
         elif direction == DataDirection.IN and data_in_len > 0:
-            sptd.DataIn = SCSI_IOCTL_DATA_IN
+            buf.sptd.DataIn = SCSI_IOCTL_DATA_IN
             data_buf = ctypes.create_string_buffer(data_in_len)
-            sptd.DataTransferLength = data_in_len
-            sptd.DataBuffer = ctypes.addressof(data_buf)
+            buf.sptd.DataTransferLength = data_in_len
+            buf.sptd.DataBuffer = ctypes.addressof(data_buf)
         else:
-            sptd.DataIn = SCSI_IOCTL_DATA_UNSPECIFIED
+            buf.sptd.DataIn = SCSI_IOCTL_DATA_UNSPECIFIED
             data_buf = None
-            sptd.DataTransferLength = 0
-            sptd.DataBuffer = 0
+            buf.sptd.DataTransferLength = 0
+            buf.sptd.DataBuffer = 0
 
         bytes_returned = ctypes.c_uint32(0)
         ok = ctypes.windll.kernel32.DeviceIoControl(
             self._handle,
             IOCTL_SCSI_PASS_THROUGH_DIRECT,
-            ctypes.byref(sptd),
-            ctypes.sizeof(sptd),
-            ctypes.byref(sptd),
-            ctypes.sizeof(sptd),
+            ctypes.byref(buf),
+            ctypes.sizeof(buf),
+            ctypes.byref(buf),
+            ctypes.sizeof(buf),
             ctypes.byref(bytes_returned),
             None,
         )
@@ -142,9 +150,9 @@ class WindowsSptdTransport:
             raise TransportError(f"DeviceIoControl(IOCTL_SCSI_PASS_THROUGH_DIRECT) failed with WinError {err}.")
 
         received = (
-            data_buf.raw[: sptd.DataTransferLength]
-            if (data_buf is not None and sptd.DataIn == SCSI_IOCTL_DATA_IN)
+            data_buf.raw[: buf.sptd.DataTransferLength]
+            if (data_buf is not None and buf.sptd.DataIn == SCSI_IOCTL_DATA_IN)
             else b""
         )
-        sense = bytes(sptd.SenseBuf)
-        return ScsiResponse(status=sptd.ScsiStatus, data=received, sense=sense)
+        sense = bytes(buf.SenseBuf)
+        return ScsiResponse(status=buf.sptd.ScsiStatus, data=received, sense=sense)
