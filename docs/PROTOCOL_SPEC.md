@@ -85,16 +85,20 @@ Every claim in this specification is tagged with its verification level:
 | `TestReady` | 59 | `0x0036a0` | 6 | IN (0 B) | `0` | `00 00 00 00 00 00` | **[OBSERVED]** |
 | `GetFirmwareVer` | 28 | `0x002210` | 12 | IN | `512` (`0x200`) | `FC 00 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
 | `GetDiskLun` | 24 | `0x002070` | 12 | IN | `1` | `FC 02 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
+| `GetSN` (`DiskImage.dll`) | 27 | `0x004be0` | 12 | IN | `16` | `FC 04 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
 | `GetDiskInfoTable` | 23 | `0x002010` | 12 | IN | `512` (`0x200`) | `FC 20 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
 | `EnableHiddenDisk` | 12 | `0x001810` | 12 | IN (0 B) | `0` | `FB 10 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
-| `SetVerifyMethod` | 57 | `0x0035e0` | 12 | IN | `1` | `FB 13 00 00 00 00 <mode> 00 00 00 00 00` | **[OBSERVED]** |
-| `SetVerifyMethod_ex` | 58 | `0x003640` | 12 | IN | `1` | `FB 13 55 00 00 00 <mode> 00 00 00 00 00` | **[OBSERVED]** |
+| `SetVerifyMethod` | 57 | `0x0035e0` | 12 | IN | `1` | `FB 13 00 00 00 00 <mode> 00 00 00 00 00` (`0x5A`=pw, `0xA5`=fp) | **[OBSERVED]** |
+| `SetVerifyMethod_ex` | 58 | `0x003640` | 12 | IN | `1` | `FB 13 55 00 00 00 <mode> 00 00 00 00 00` (`0xA5`=fp) | **[OBSERVED]** |
 | `VerifyPassword` | 63 | `0x0037d0` | 12 | OUT | `sectors * 512` | `FB 21 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
-| `CheckInSD` | 7 | `0x001560` | 12 | OUT | `sectors * 512` | `FB 22 00 00 00 00 <flag> 00 00 00 00 00` | **[OBSERVED]** |
+| `CheckInSD` | 7 | `0x001560` | 12 | OUT | `sectors * 512` | `FB 22 00 00 00 00 <1 if flag==0 else 0> 00 00 00 00 00` | **[OBSERVED]** |
+| `SetPassword` | 56 | `0x003580` | 12 | OUT | `sectors * 512` | `FB 23 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
 | `LogoutSD` | 39 | `0x002860` | 12 | IN (0 B) | `0` | `FB 25 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
+| `GetDataKey` | 21 | `0x001fb0` | 12 | IN | `sectors * 512` | `FB 26 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
 | `VerifyAdminPassword` | 62 | `0x003770` | 12 | OUT | `sectors * 512` | `FB 40 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
 | `UnlockDisk` | 60 | `0x003700` | 12 | IN (0 B) | `0` | `FB 42 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
 | `GetSDState` | 34 | `0x002730` | 12 | IN | `1` | `FB 44 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
+| `GetSeedKey` | 35 | `0x002780` | 12 | IN | `sectors * 512` | `FB 46 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
 | `ExecuteCmd` | 17 | `0x001a80` | 12 | OUT -> IN | `inLen` -> `512` | `F8 00 00 00 00 00 <0x57\|0x00> 00 00 00 00 00` | **[OBSERVED]** |
 | `SendCosCmd` | 51 | `0x0033c0` | 16 | OUT -> IN | `cmdLen` -> `respLen` | `F7 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00` | **[OBSERVED]** |
 
@@ -134,19 +138,28 @@ Every claim in this specification is tagged with its verification level:
 
 ## 5. Authentication & PrivDisk Lifecycle
 
-### 5.1 Sector-Padded Password Payloads **[OBSERVED]**
+### 5.1 Password Authentication, `CalcTransKey`, and `CheckInSD` **[OBSERVED]**
 
-Both `VerifyPassword` (`FB 21`, RVA `0x0037d0`) and `VerifyAdminPassword` (`FB 40`, RVA `0x003770`), as well as `CheckInSD` (`FB 22`, RVA `0x001560`), compute the transfer length as:
-```
-dataLen = (uint16_t)sectorCount << 9   // sectorCount * 512 bytes
-```
-The exact internal structure of the 512-byte credential block (e.g., plaintext/UTF-8, salted hash, or challenge-response) is prepared by the caller (`UserTool.exe`) before calling `CmdDll.dll` **[INFERRED — pending USBPcap wire verification]**.
+Recovered from `UserTool.exe` (`0x00406fb0..0x00407076`) and `DiskImage.dll` (`CalcTransKey` @ `0x100044d0`, `sub_100041b0`, `des_crypt` @ `0x10001940`):
+
+1. **Select Password Mode**: `SetVerifyMethod(hDev, 0x5A, &status)` (`FB 13 00 00 00 00 5A ...`).
+2. **Fetch 512-byte Challenge/Seed**: `GetDataKey(hDev, seed_512, sectors=1)` (`FB 26 ...`, 512 B IN).
+3. **Derive 32-byte Transport Key (`CalcTransKey(password, seed_512, out_32, max_len=0x80)`)**:
+   - `digest = SHA256(password_bytes + seed_512[0:512])`
+   - `iterations = reduce(xor, digest)` (`0..255`, XOR of all 32 digest bytes)
+   - Repeat `iterations` times: `digest = SHA256(password_bytes + digest)`
+   - Output: `trans_key[0:32]`.
+4. **Encrypt Proof Block (`des_crypt(buf, buf, key_24, blocks=4, encrypt=1, mode=2)`)**:
+   - `mode = 2` is 3-key **3DES-EDE-ECB** (`K1 = trans_key[8:16]`, `K2 = trans_key[16:24]`, `K3 = trans_key[24:32]`).
+   - Encrypts `trans_key[0:32]` (4 blocks of 8 bytes) in-place into `buf_512[0:32]` (leaving `buf_512[32:512]` from `GetDataKey`).
+5. **Submit Credential**: `CheckInSD(hDev, buf_512, sectors=1, flag=1)` (`FB 22 00 00 00 00 00 ...`, 512 B OUT).
+   - Note: `VerifyPassword` (`FB 21`), `VerifyAdminPassword` (`FB 40`), `SetPassword` (`FB 23`), and `CheckInSD` (`FB 22`) all compute transfer length as `(uint16_t)sectorCount << 9` (`sectorCount * 512` bytes).
 
 ### 5.2 Verification Method & Secure Disk State
 
 - **`SetVerifyMethod` (`FB 13 00 00 00 00 <mode> ...`)** & **`SetVerifyMethod_ex` (`FB 13 55 00 00 00 <mode> ...`)** **[OBSERVED]**:
   - `cdb[2] = 0x55` distinguishes the extended variant (`_ex`).
-  - `cdb[6] = mode` selects the verification mode (e.g., password vs. fingerprint **[INFERRED]**).
+  - `cdb[6] = mode`: **`0x5A`** = password verification (`UserTool.exe` `0x00406fd7`), **`0xA5`** = fingerprint verification (`UserTool.exe` `0x0041238a` & `0x004123b5`).
   - Returns a 1-byte status payload.
 - **`GetSDState` (`FB 44 ...`)** **[OBSERVED]**:
   - Reads 1 byte indicating Secure Disk (PrivDisk) state (e.g., locked vs. unlocked **[INFERRED]**).
