@@ -1,61 +1,65 @@
 # anchuan-sccii-linux
 
-Reverse-engineering workspace and Linux userspace driver project for the **Anchuan SCCII USB Fingerprint Key / PrivDisk** (`"安创SCCII USB Key开发"`).
+Reverse-engineering workspace and modular Linux userspace driver for the **Anchuan SCCII USB Fingerprint Key / PrivDisk** (`"安创SCCII USB Key开发"`).
 
-## Confirmed Hardware Profile
+## Confirmed Hardware & Protocol Profile
 
 | Property | Value |
 |---|---|
 | **VID : PID** | `0xABCD : 0x1000` (Rev `0x0100`) |
 | **USB Class / SubClass / Protocol** | `0x08` (Mass Storage) / `0x06` (SCSI) / `0x50` (Bulk-Only Transport) |
-| **Transport Architecture** | **SCSI Pass-Through** (`DEVICEIO.dll::SendDeviceCmd` -> `CmdDll.dll::ExecuteCmd` & `SendCosCmd`) |
-| **LUN 0** | Public USB Flash Drive |
-| **LUN 1** | Hardware-gated PrivDisk (unlocked via fingerprint / password) |
-| **LUN 2** | Read-only Virtual CD-ROM (`UserTool` Windows suite) |
+| **Windows Transport (`DEVICEIO.dll`)** | `IOCTL_SCSI_PASS_THROUGH` (`0x0004D004`, 45s timeout, `sub_1720`) |
+| **Linux Transport** | `SG_IO` (`0x2285`) on `/dev/sg*` |
+| **Recovered Vendor Opcodes (`CmdDll.dll`)** | `0xF7` (`SendCosCmd` 16B), `0xF8` (`ExecuteCmd` 12B), `0xFB` (Auth/PrivDisk), `0xFC` (Device/FW Info) |
+| **LUN 0 / LUN 1 / LUN 2** | Public Flash / Hardware-gated PrivDisk / Virtual CD-ROM (`UserTool`) |
 
-## Repository Layout
+See [docs/PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md) for the complete disassembly-verified CDB byte tables and RVAs.
+
+## Package Architecture
 
 ```
 anchuan-sccii-linux/
+├── src/anchuan_sccii/
+│   ├── transport/          # Strategy Pattern: ScsiTransport, LinuxSgIoTransport, WindowsSptdTransport, MockScsiTransport
+│   ├── protocol/           # Typed CDB builders (cdb.py), COS/ExecuteCmd tunnels (cos.py), USBPcap parser (pcap_parser.py)
+│   ├── session.py          # Type-State pipeline: DisconnectedDevice -> ConnectedDevice -> AuthenticatedDevice -> UnlockedPrivDisk
+│   ├── exceptions.py       # Domain exceptions (incl. SessionExpiredError / DeviceDisconnectedError)
+│   └── cli.py              # `anchuan-ctl` CLI entrypoint
+├── tests/
+│   ├── unit/               # CDB builders, COS framing, CBW/CSW parser, type-state transitions
+│   ├── integration/        # Full session lifecycle on MockScsiTransport & synthetic .pcapng decoding
+│   └── e2e/                # `anchuan-ctl` CLI invocations
 ├── docs/
-│   ├── TECHNICAL_BRIEFING.md   # Project scope & protocol architecture overview
-│   ├── HARDWARE_DISCOVERY.md   # Windows PnP & Linux lsusb/lsscsi enumeration logs
-│   ├── BINARY_ANALYSIS.md      # REA static analysis of DEVICEIO.dll & CmdDll.dll
-│   ├── CAPTURE_GUIDE.md        # Wireshark/USBPcap & Linux usbmon capture guide
-│   └── rea/                    # Retained REA JSON evidence artifacts
-├── udev/
-│   └── 99-anchuan-sccii.rules  # Linux non-root udev permissions for USB & /dev/sg*
-├── tools/
-│   ├── scsi_probe.py           # Cross-platform SCSI Pass-Through prober (SG_IO / SPTD)
-│   └── parse_usbpcap_scsi.py   # USBPcap CBW/CSW vendor SCSI CDB extractor
-├── captures/                   # Local .pcapng captures (gitignored for privacy)
-└── vendor/                     # Local copies of vendor binaries for offline REA (gitignored)
+│   ├── PROTOCOL_SPEC.md    # Disassembly-verified SCSI protocol specification
+│   ├── BINARY_ANALYSIS.md  # REA & capstone static analysis of DEVICEIO.dll & CmdDll.dll
+│   ├── HARDWARE_DISCOVERY.md
+│   ├── CAPTURE_GUIDE.md
+│   └── TECHNICAL_BRIEFING.md
+├── tools/                  # Thin compatibility wrappers delegating to `anchuan-ctl`
+└── udev/
+    └── 99-anchuan-sccii.rules
 ```
 
 ## Quick Start
 
-### 1. Run Static Analysis with REA
-
 ```bash
-# Inspect exports/imports of vendor DLLs (example using REA CLI)
-npx -y rea-agents@6.10.1 inspect-native-exports E:\DEVICEIO.dll --json
-npx -y rea-agents@6.10.1 inspect-native-exports E:\CmdDll.dll --json
-```
+# Install package + dev tools
+uv sync --all-extras
 
-### 2. Test Read-Only SCSI INQUIRY
+# Print recovered protocol specification
+uv run anchuan-ctl spec
 
-```bash
-# On Linux (after installing udev/99-anchuan-sccii.rules):
-uv run python tools/scsi_probe.py /dev/sg2
+# Read-only hardware probe (Linux / Windows / offline mock)
+uv run anchuan-ctl probe /dev/sg2
+uv run anchuan-ctl probe \\.\E:
+uv run anchuan-ctl probe mock://demo --mock --json
 
-# On Windows (from an elevated terminal if needed):
-uv run python tools/scsi_probe.py \\.\E:
-```
+# Decode USBPcap captures (vendor SCSI commands highlighted by default)
+uv run anchuan-ctl parse-capture captures/01_init_status.pcapng --json
 
-### 3. Extract Vendor SCSI CDBs from USBPcap Captures
-
-```bash
-uv run python tools/parse_usbpcap_scsi.py captures/01_init_status.pcapng
+# Run lint & tests
+uv run ruff check .
+uv run pytest -v
 ```
 
 ## Privacy & Safety Notice
