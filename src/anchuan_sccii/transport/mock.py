@@ -63,6 +63,13 @@ class MockScsiTransport:
         self.verify_method: int = 0
         self._pending_cos_cmd: bytes = b""
         self._pending_exec_cmd: bytes = b""
+        # Default enrolled fingerprint slots: list of (finger_id, role, name_16b)
+        self.enrolled_fingers: list[tuple[int, int, bytes]] = [
+            (0, 1, b"admin_thumb".ljust(16, b"\x00")),
+        ]
+        self.matched_user_id: bytes = b"\x01\x00\x00\x00"
+        self.module_config: bytes = bytes(range(64))
+        self.data_key_seed: bytes = bytes([i & 0xFF for i in range(512)])
         self.history: list[RecordedCommand] = []
 
     @property
@@ -176,11 +183,26 @@ class MockScsiTransport:
             self.authenticated = False
             return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x21, 0x00))
 
+        if subcmd == 0x22:  # CheckInSD (512 B OUT)
+            if direction != DataDirection.OUT or len(data_out) == 0 or len(data_out) % 512 != 0:
+                return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x26, 0x00))
+            self.authenticated = True
+            return ScsiResponse(status=SCSI_STATUS_GOOD)
+
+        if subcmd == 0x23:  # SetPassword (512 B OUT)
+            if direction != DataDirection.OUT or len(data_out) == 0 or len(data_out) % 512 != 0:
+                return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x26, 0x00))
+            return ScsiResponse(status=SCSI_STATUS_GOOD)
+
         if subcmd == 0x25:  # LogoutSD
             self.authenticated = False
             self.privdisk_unlocked = False
             self.hidden_disk_enabled = False
             return ScsiResponse(status=SCSI_STATUS_GOOD)
+
+        if subcmd in (0x26, 0x46):  # GetDataKey / GetSeedKey (sectors * 512 B IN)
+            buf = (self.data_key_seed * ((data_in_len // 512) + 1))[:data_in_len]
+            return ScsiResponse(status=SCSI_STATUS_GOOD, data=buf)
 
         if subcmd == 0x42:  # UnlockDisk
             if not self.authenticated:
@@ -216,7 +238,46 @@ class MockScsiTransport:
             if op == 0x02:  # DetectFinger -> [0x00, finger_present=1]
                 body = b"\x00\x01"
                 resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
-            elif op in (0x0C, 0x0D, 0xAA):  # Reboot / CaptureImage / VrfAuth -> [status=0]
+            elif op == 0x03:  # VerifyFinger -> [0x00, user_id:4B]
+                body = b"\x00" + self.matched_user_id[:4].ljust(4, b"\x00")
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0x04:  # ListFingers -> [0x00, 18-byte records...]
+                rec_bytes = b"".join(
+                    bytes([fid, role]) + name[:16].ljust(16, b"\x00") for fid, role, name in self.enrolled_fingers
+                )
+                body = b"\x00" + rec_bytes
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0x06:  # DeleteFinger -> remove finger_id if present
+                if len(cmd) >= 6:
+                    target_fid = cmd[5]
+                    self.enrolled_fingers = [e for e in self.enrolled_fingers if e[0] != target_fid]
+                body = b"\x00"
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0x08:  # EnrollFingerCommit -> add/replace slot record
+                if len(cmd) >= 23:
+                    fid, role, name_16b = cmd[5], cmd[6], cmd[7:23]
+                    self.enrolled_fingers = [e for e in self.enrolled_fingers if e[0] != fid]
+                    self.enrolled_fingers.append((fid, role, name_16b))
+                body = b"\x00"
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0x0A:  # SetModuleConfig -> store first 32 bytes
+                if len(cmd) >= 33:
+                    self.module_config = cmd[1:33] + self.module_config[32:]
+                body = b"\x00"
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0x0B:  # GetModuleConfig -> [0x00, 64 B]
+                body = b"\x00" + self.module_config[:64].ljust(64, b"\x00")
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0x0F:  # GetEnrollState -> [0x00, 1 if enrolled else 0]
+                body = bytes([0x00, 0x01 if self.enrolled_fingers else 0x00])
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0xAB:  # GetAuthChallenge -> [0x00, 16 B challenge]
+                body = b"\x00" + bytes(range(16))
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0xFF:  # GetModuleInfo -> [0x00, info ASCII]
+                body = b"\x00ANCHUAN-FP-MOD"
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op in (0x05, 0x07, 0x09, 0x0C, 0x0D, 0xAA, 0xAC):  # Single-status-byte commands
                 body = b"\x00"
                 resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
             elif op == 0x0E:  # ReadImageChunk -> [status=0] + 256 B synthetic grayscale pixels

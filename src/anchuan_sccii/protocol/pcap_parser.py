@@ -14,11 +14,15 @@ from anchuan_sccii.protocol.cdb import (
     OP_SECURITY_CTL,
     SUB_CHECK_IN_SD,
     SUB_ENABLE_HIDDEN_DISK,
+    SUB_GET_DATA_KEY,
     SUB_GET_DISK_INFO_TABLE,
     SUB_GET_DISK_LUN,
     SUB_GET_FIRMWARE_VER,
     SUB_GET_SD_STATE,
+    SUB_GET_SEED_KEY,
+    SUB_GET_SN,
     SUB_LOGOUT_SD,
+    SUB_SET_PASSWORD,
     SUB_SET_VERIFY_METHOD,
     SUB_UNLOCK_DISK,
     SUB_VERIFY_ADMIN_PASSWORD,
@@ -50,6 +54,7 @@ STANDARD_SCSI_OPCODES: dict[int, str] = {
 _VENDOR_0XFC_LABELS: dict[int, str] = {
     SUB_GET_FIRMWARE_VER: "VENDOR:GetFirmwareVer",
     SUB_GET_DISK_LUN: "VENDOR:GetDiskLun",
+    SUB_GET_SN: "VENDOR:GetSN",
     SUB_GET_DISK_INFO_TABLE: "VENDOR:GetDiskInfoTable",
 }
 
@@ -58,10 +63,13 @@ _VENDOR_0XFB_LABELS: dict[int, str] = {
     SUB_SET_VERIFY_METHOD: "VENDOR:SetVerifyMethod",
     SUB_VERIFY_PASSWORD: "VENDOR:VerifyPassword",
     SUB_CHECK_IN_SD: "VENDOR:CheckInSD",
+    SUB_SET_PASSWORD: "VENDOR:SetPassword",
     SUB_LOGOUT_SD: "VENDOR:LogoutSD",
+    SUB_GET_DATA_KEY: "VENDOR:GetDataKey",
     SUB_VERIFY_ADMIN_PASSWORD: "VENDOR:VerifyAdminPassword",
     SUB_UNLOCK_DISK: "VENDOR:UnlockDisk",
     SUB_GET_SD_STATE: "VENDOR:GetSDState",
+    SUB_GET_SEED_KEY: "VENDOR:GetSeedKey",
 }
 
 

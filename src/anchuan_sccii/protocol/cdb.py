@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
 from dataclasses import dataclass
 
@@ -29,10 +30,17 @@ SUB_ENABLE_HIDDEN_DISK = 0x10  # EnableHiddenDisk (RVA 0x001810)
 SUB_SET_VERIFY_METHOD = 0x13  # SetVerifyMethod (RVA 0x0035e0) / _ex (RVA 0x003640)
 SUB_VERIFY_PASSWORD = 0x21  # VerifyPassword (RVA 0x0037d0)
 SUB_CHECK_IN_SD = 0x22  # CheckInSD (RVA 0x001560)
+SUB_SET_PASSWORD = 0x23  # SetPassword (RVA 0x003580)
 SUB_LOGOUT_SD = 0x25  # LogoutSD (RVA 0x002860)
+SUB_GET_DATA_KEY = 0x26  # GetDataKey (RVA 0x001fb0, IN sectors*512 B)
 SUB_VERIFY_ADMIN_PASSWORD = 0x40  # VerifyAdminPassword (RVA 0x003770)
 SUB_UNLOCK_DISK = 0x42  # UnlockDisk (RVA 0x003700)
 SUB_GET_SD_STATE = 0x44  # GetSDState (RVA 0x002730)
+SUB_GET_SEED_KEY = 0x46  # GetSeedKey (RVA 0x002780, IN sectors*512 B)
+
+# Confirmed SetVerifyMethod / SetVerifyMethod_ex mode bytes (UserTool.exe 0x00406fd7 & 0x0041238a)
+VERIFY_MODE_PASSWORD = 0x5A
+VERIFY_MODE_FINGERPRINT = 0xA5
 
 SECTOR_SIZE = 512
 
@@ -234,6 +242,91 @@ def build_get_sn() -> ScsiCommand:
         data_in_len=16,
         dll_ref="DiskImage.dll::GetSN@0x004be0",
     )
+
+
+def build_get_data_key(sectors: int = 1) -> ScsiCommand:
+    """Build 12-byte GetDataKey CDB (`CmdDll.dll::GetDataKey`, RVA `0x001fb0`, IN sectors*512 B)."""
+    if not (1 <= sectors <= 0xFFFF):
+        raise ProtocolError(f"Sector count must be 1..65535, got {sectors}")
+    return ScsiCommand(
+        name="GetDataKey",
+        cdb=_cdb12(OP_SECURITY_CTL, SUB_GET_DATA_KEY),
+        direction=DataDirection.IN,
+        data_in_len=sectors * SECTOR_SIZE,
+        dll_ref="CmdDll.dll::GetDataKey@0x001fb0",
+    )
+
+
+def build_get_seed_key(sectors: int = 1) -> ScsiCommand:
+    """Build 12-byte GetSeedKey CDB (`CmdDll.dll::GetSeedKey`, RVA `0x002780`, IN sectors*512 B)."""
+    if not (1 <= sectors <= 0xFFFF):
+        raise ProtocolError(f"Sector count must be 1..65535, got {sectors}")
+    return ScsiCommand(
+        name="GetSeedKey",
+        cdb=_cdb12(OP_SECURITY_CTL, SUB_GET_SEED_KEY),
+        direction=DataDirection.IN,
+        data_in_len=sectors * SECTOR_SIZE,
+        dll_ref="CmdDll.dll::GetSeedKey@0x002780",
+    )
+
+
+def build_check_in_sd(payload: bytes, *, flag: int = 1) -> ScsiCommand:
+    """Build 12-byte CheckInSD CDB (`CmdDll.dll::CheckInSD`, RVA `0x001560`, OUT sectors*512 B).
+
+    Note: In `CmdDll.dll::CheckInSD` (`0x10001570..0x1000159a`), `cdb[6]` is set to `1`
+    when `flag == 0` and `0` when `flag != 0`.
+    """
+    padded = pad_to_sectors(payload)
+    b6 = 0x01 if flag == 0 else 0x00
+    return ScsiCommand(
+        name="CheckInSD",
+        cdb=_cdb12(OP_SECURITY_CTL, SUB_CHECK_IN_SD, b6=b6),
+        direction=DataDirection.OUT,
+        data_out=padded,
+        dll_ref="CmdDll.dll::CheckInSD@0x001560",
+    )
+
+
+def build_set_password(payload: bytes) -> ScsiCommand:
+    """Build 12-byte SetPassword CDB (`CmdDll.dll::SetPassword`, RVA `0x003580`, OUT sectors*512 B)."""
+    padded = pad_to_sectors(payload)
+    return ScsiCommand(
+        name="SetPassword",
+        cdb=_cdb12(OP_SECURITY_CTL, SUB_SET_PASSWORD),
+        direction=DataDirection.OUT,
+        data_out=padded,
+        dll_ref="CmdDll.dll::SetPassword@0x003580",
+    )
+
+
+def calc_trans_key(password: bytes, seed: bytes, *, max_len: int = 0x80) -> bytes:
+    """Derive the 32-byte transport key matching `DiskImage.dll::CalcTransKey` (RVA `0x44d0`).
+
+    Algorithm recovered from `DiskImage.dll::CalcTransKey` (`0x100044d0`) & `sub_100041b0`:
+    1. `pw = password[:nul_pos]` if a NUL byte occurs within `max_len`, else `password`
+       (when `password` is shorter than `max_len`, callers in `UserTool.exe` pass a
+       NUL-terminated buffer of size `max_len = 0x80`).
+    2. `digest = SHA256(pw + seed[:512])`
+    3. `iterations = XOR of all 32 bytes of digest` (0..255)
+    4. Repeat `iterations` times: `digest = SHA256(pw + digest)`
+    """
+    if len(seed) < SECTOR_SIZE:
+        raise ProtocolError(f"CalcTransKey requires a {SECTOR_SIZE}-byte seed, got {len(seed)} bytes.")
+    if not (1 <= max_len <= 0xFF):
+        raise ProtocolError(f"CalcTransKey max_len must be 1..255, got {max_len}")
+
+    # Mirror get_str_len(password, max_len): NUL-terminated within max_len bytes
+    pw_buf = password.ljust(max_len, b"\x00")[:max_len]
+    nul_idx = pw_buf.find(b"\x00")
+    pw = pw_buf[:nul_idx] if nul_idx != -1 else b""
+
+    digest = hashlib.sha256(pw + seed[:SECTOR_SIZE]).digest()
+    iterations = 0
+    for b in digest:
+        iterations ^= b
+    for _ in range(iterations):
+        digest = hashlib.sha256(pw + digest).digest()
+    return digest
 
 
 def parse_inquiry(data: bytes) -> InquiryResponse:

@@ -13,7 +13,14 @@ from pathlib import Path
 
 from anchuan_sccii import __version__
 from anchuan_sccii.exceptions import AnchuanError
-from anchuan_sccii.protocol.biometric import detect_finger, verify_auth_status
+from anchuan_sccii.protocol.biometric import (
+    delete_finger,
+    detect_finger,
+    get_enroll_state,
+    list_fingers,
+    verify_auth_status,
+    verify_finger,
+)
 from anchuan_sccii.protocol.cdb import build_get_sn
 from anchuan_sccii.protocol.pcap_parser import parse_usbpcap_file
 from anchuan_sccii.session import DisconnectedDevice
@@ -30,18 +37,23 @@ PROTOCOL_SPEC_SUMMARY = {
     "vendor_opcodes": {
         "0xF7": "SendCosCmd (16-byte CDB, 2-phase OUT->IN COS APDU tunnel, RVA 0x0033c0)",
         "0xF8": (
-            "ExecuteCmd / ExecuteCmd_ext (12-byte CDB, 2-byte BE length header, "
-            "biometric 0x02/0x0C/0x0D/0x0E/0xAA/0xB0)"
+            "ExecuteCmd / ExecuteCmd_ext (12-byte CDB, 2-byte BE length header; "
+            "0x02 DetectFinger, 0x03 VerifyFinger, 0x04 ListFingers, 0x06 DeleteFinger, "
+            "0x07 EnrollStep, 0x08 EnrollCommit, 0x0C Reboot, 0x0D/0x0E Image, 0x0F EnrollState, "
+            "0xAA VrfAuth, 0xAB/0xAC/0xB0/0xFF)"
         ),
         "0xFB": {
             "0x10": "EnableHiddenDisk (RVA 0x001810)",
-            "0x13": "SetVerifyMethod / SetVerifyMethod_ex (cdb[2]=0x55, cdb[6]=mode)",
+            "0x13": "SetVerifyMethod / SetVerifyMethod_ex (cdb[2]=0x55, cdb[6]=0x5A password / 0xA5 finger)",
             "0x21": "VerifyPassword (OUT sectors*512 B, RVA 0x0037d0)",
-            "0x22": "CheckInSD (OUT sectors*512 B, RVA 0x001560)",
+            "0x22": "CheckInSD (OUT sectors*512 B, 3DES(CalcTransKey), RVA 0x001560)",
+            "0x23": "SetPassword (OUT sectors*512 B, RVA 0x003580)",
             "0x25": "LogoutSD (RVA 0x002860)",
+            "0x26": "GetDataKey (IN sectors*512 B, RVA 0x001fb0)",
             "0x40": "VerifyAdminPassword (OUT sectors*512 B, RVA 0x003770)",
             "0x42": "UnlockDisk (RVA 0x003700)",
             "0x44": "GetSDState (IN 1 B, RVA 0x002730)",
+            "0x46": "GetSeedKey (IN sectors*512 B, RVA 0x002780)",
         },
         "0xFC": {
             "0x00": "GetFirmwareVer (IN 512 B, RVA 0x002210)",
@@ -111,6 +123,71 @@ def _cmd_finger(args: argparse.Namespace) -> int:
             else:
                 print(f"VrfAuth: {'VERIFIED' if vrf.ok else 'LOCKED'} (0x{vrf.status:02x})")
             return 0
+
+        if args.action == "enroll-state":
+            state = get_enroll_state(transport)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "has_enrolled_fingers": state.has_enrolled_fingers,
+                            "flag": f"0x{state.raw_flag:02x}",
+                            "status": f"0x{state.status:02x}",
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(
+                    f"EnrollState: {'ENROLLED' if state.has_enrolled_fingers else 'NONE'} "
+                    f"(flag=0x{state.raw_flag:02x}, status=0x{state.status:02x})"
+                )
+            return 0
+
+        if args.action == "list":
+            records = list_fingers(transport)
+            if args.json:
+                print(
+                    json.dumps(
+                        [{"finger_id": r.finger_id, "role": r.role, "name": r.name} for r in records],
+                        indent=2,
+                    )
+                )
+            else:
+                if not records:
+                    print("No enrolled fingerprints.")
+                for r in records:
+                    print(f"  slot={r.finger_id} role=0x{r.role:02x} name={r.name!r}")
+            return 0
+
+        if args.action == "verify":
+            res = verify_finger(transport)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "matched": res.matched,
+                            "user_id_hex": res.user_id.hex(),
+                            "status": f"0x{res.status:02x}",
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(
+                    f"VerifyFinger: {'MATCH' if res.matched else 'NO_MATCH'} "
+                    f"(user_id={res.user_id.hex()}, status=0x{res.status:02x})"
+                )
+            return 0 if res.matched else 1
+
+        if args.action == "delete":
+            uid = bytes.fromhex(args.user_id)
+            resp = delete_finger(transport, uid, args.finger_id)
+            if args.json:
+                print(json.dumps({"deleted": resp.ok, "finger_id": args.finger_id, "status": f"0x{resp.status:02x}"}))
+            else:
+                print(f"DeleteFinger(slot={args.finger_id}): {'OK' if resp.ok else 'FAILED'} (0x{resp.status:02x})")
+            return 0 if resp.ok else 1
 
         polls = args.max_polls if args.poll else 1
         for i in range(polls):
@@ -233,13 +310,19 @@ def build_parser() -> argparse.ArgumentParser:
     probe_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     probe_p.set_defaults(func=_cmd_probe)
 
-    finger_p = subparsers.add_parser("finger", help="Biometric sensor polling and verification status.")
-    finger_p.add_argument("action", choices=["detect", "auth-status"], help="Biometric action to run.")
+    finger_p = subparsers.add_parser("finger", help="Biometric sensor polling, verification, and slot management.")
+    finger_p.add_argument(
+        "action",
+        choices=["detect", "auth-status", "verify", "list", "enroll-state", "delete"],
+        help="Biometric action to run.",
+    )
     finger_p.add_argument("device", help=r"Device path (Linux: /dev/sg2, Windows: \\.\E:)")
     finger_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
     finger_p.add_argument("--poll", action="store_true", help="Poll until finger is detected or max-polls reached.")
     finger_p.add_argument("--max-polls", type=int, default=20, help="Maximum poll attempts when --poll is set.")
     finger_p.add_argument("--interval", type=float, default=0.25, help="Seconds between polls.")
+    finger_p.add_argument("--user-id", default="00000000", help="4-byte hex user_id for delete (default: 00000000).")
+    finger_p.add_argument("--finger-id", type=int, default=0, help="Fingerprint slot ID (0..9) for delete.")
     finger_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     finger_p.set_defaults(func=_cmd_finger)
 
