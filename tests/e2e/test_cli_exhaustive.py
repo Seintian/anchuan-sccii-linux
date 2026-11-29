@@ -27,7 +27,21 @@ def test_cli_probe_text_output(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "Device    : /dev/sg2" in out
     assert "Firmware" in out
-    assert "PrivDisk  : LOCKED" in out
+    assert "VrfAuth   : VERIFIED" in out
+
+
+def test_cli_finger_unlock_lock_mock(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["finger", "detect", "/dev/sg2", "--mock", "--poll", "--max-polls", "2"]) == 0
+    assert "PRESENT" in capsys.readouterr().out
+
+    assert main(["finger", "auth-status", "/dev/sg2", "--mock", "--json"]) == 0
+    assert '"auth_verified": true' in capsys.readouterr().out
+
+    assert main(["unlock", "/dev/sg2", "--mock", "--password", "secret123"]) == 0
+    assert "unlocked" in capsys.readouterr().out
+
+    assert main(["lock", "/dev/sg2", "--mock"]) == 0
+    assert "locked" in capsys.readouterr().out
 
 
 def test_cli_parse_capture_text_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

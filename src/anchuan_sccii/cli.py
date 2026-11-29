@@ -3,28 +3,36 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import platform
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
 from anchuan_sccii import __version__
 from anchuan_sccii.exceptions import AnchuanError
+from anchuan_sccii.protocol.biometric import detect_finger, verify_auth_status
+from anchuan_sccii.protocol.cdb import build_get_sn
 from anchuan_sccii.protocol.pcap_parser import parse_usbpcap_file
 from anchuan_sccii.session import DisconnectedDevice
 from anchuan_sccii.transport import MockScsiTransport, ScsiTransport, create_platform_transport
 
 PROTOCOL_SPEC_SUMMARY = {
-    "device": "Anchuan SCCII USB Fingerprint Key / PrivDisk",
+    "device": "Anchuan SCCII USB Fingerprint Key / PrivDisk (AisinoChip UDisk Ver0.3.9.5_8064_ofilm)",
     "vid": "0xABCD",
     "pid": "0x1000",
     "usb_class": "0x08:0x06:0x50 (Mass Storage / SCSI / BOT)",
-    "windows_ioctl": "0x0004D004 (IOCTL_SCSI_PASS_THROUGH, DEVICEIO.dll::sub_1720)",
+    "windows_ioctl": "0x0004D004 / 0x0004D014 (SCSI Pass-Through, DEVICEIO.dll / DiskImage.dll)",
     "linux_ioctl": "0x2285 (SG_IO on /dev/sg*)",
     "default_timeout_s": 45,
     "vendor_opcodes": {
         "0xF7": "SendCosCmd (16-byte CDB, 2-phase OUT->IN COS APDU tunnel, RVA 0x0033c0)",
-        "0xF8": "ExecuteCmd (12-byte CDB, 2-phase OUT->512B IN tunnel, RVA 0x001a80)",
+        "0xF8": (
+            "ExecuteCmd / ExecuteCmd_ext (12-byte CDB, 2-byte BE length header, "
+            "biometric 0x02/0x0C/0x0D/0x0E/0xAA/0xB0)"
+        ),
         "0xFB": {
             "0x10": "EnableHiddenDisk (RVA 0x001810)",
             "0x13": "SetVerifyMethod / SetVerifyMethod_ex (cdb[2]=0x55, cdb[6]=mode)",
@@ -38,24 +46,30 @@ PROTOCOL_SPEC_SUMMARY = {
         "0xFC": {
             "0x00": "GetFirmwareVer (IN 512 B, RVA 0x002210)",
             "0x02": "GetDiskLun (IN 1 B, RVA 0x002070)",
+            "0x04": "GetSN (IN 16 B, DiskImage.dll RVA 0x004be0)",
             "0x20": "GetDiskInfoTable (IN 512 B, RVA 0x002010)",
         },
     },
 }
 
 
-def _cmd_probe(args: argparse.Namespace) -> int:
-    transport: ScsiTransport
-    if args.mock:
-        transport = MockScsiTransport(device_path=args.device)
-    else:
-        transport = create_platform_transport(args.device)
+def _open_transport(device: str, *, mock: bool) -> ScsiTransport:
+    if mock:
+        return MockScsiTransport(device_path=device)
+    return create_platform_transport(device)
 
+
+def _cmd_probe(args: argparse.Namespace) -> int:
+    transport = _open_transport(args.device, mock=args.mock)
     connected = DisconnectedDevice().connect(transport)
     try:
         fw = connected.get_firmware_version()
-        sd_state = connected.get_sd_state()
         lun = connected.get_disk_lun()
+        sn_cmd = build_get_sn()
+        sn_resp = transport.execute(sn_cmd.cdb, direction=sn_cmd.direction, data_in_len=sn_cmd.data_in_len)
+        sn_hex = sn_resp.data.hex() if sn_resp.ok else ""
+        fp = detect_finger(transport)
+        vrf = verify_auth_status(transport)
         result = {
             "device": args.device,
             "vendor": connected.inquiry.vendor,
@@ -65,8 +79,10 @@ def _cmd_probe(args: argparse.Namespace) -> int:
             "removable": connected.inquiry.removable,
             "firmware_version": fw.version,
             "lun": lun,
-            "privdisk_unlocked": sd_state.is_unlocked,
-            "sd_state_byte": f"0x{sd_state.raw_byte:02x}",
+            "serial_hex": sn_hex,
+            "finger_present": fp.finger_present,
+            "auth_verified": vrf.ok,
+            "vrf_status_byte": f"0x{vrf.status:02x}",
         }
     finally:
         connected.disconnect()
@@ -78,8 +94,76 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         print(f"INQUIRY   : {result['vendor']} / {result['product']} (Rev {result['revision']}, PDT {result['pdt']})")
         print(f"Firmware  : {result['firmware_version']}")
         print(f"LUN       : {result['lun']}")
-        print(f"PrivDisk  : {'UNLOCKED' if result['privdisk_unlocked'] else 'LOCKED'} ({result['sd_state_byte']})")
+        print(f"Serial    : {result['serial_hex']}")
+        print(f"Finger    : {'PRESENT' if result['finger_present'] else 'NONE'}")
+        print(f"VrfAuth   : {'VERIFIED' if result['auth_verified'] else 'LOCKED'} ({result['vrf_status_byte']})")
     return 0
+
+
+def _cmd_finger(args: argparse.Namespace) -> int:
+    transport = _open_transport(args.device, mock=args.mock)
+    connected = DisconnectedDevice().connect(transport)
+    try:
+        if args.action == "auth-status":
+            vrf = verify_auth_status(transport)
+            if args.json:
+                print(json.dumps({"auth_verified": vrf.ok, "status": f"0x{vrf.status:02x}"}, indent=2))
+            else:
+                print(f"VrfAuth: {'VERIFIED' if vrf.ok else 'LOCKED'} (0x{vrf.status:02x})")
+            return 0
+
+        polls = args.max_polls if args.poll else 1
+        for i in range(polls):
+            fp = detect_finger(transport)
+            if args.json:
+                print(json.dumps({"poll": i + 1, "finger_present": fp.finger_present, "status": f"0x{fp.status:02x}"}))
+            else:
+                print(f"[poll {i + 1}] Finger: {'PRESENT' if fp.finger_present else 'NONE'} (status=0x{fp.status:02x})")
+            if fp.finger_present and args.poll:
+                return 0
+            if i + 1 < polls:
+                time.sleep(args.interval)
+        return 0
+    finally:
+        connected.disconnect()
+
+
+def _cmd_unlock(args: argparse.Namespace) -> int:
+    pw = args.password if args.password is not None else getpass.getpass("Device password: ")
+    transport = _open_transport(args.device, mock=args.mock)
+    connected = DisconnectedDevice().connect(transport)
+    try:
+        auth = connected.authenticate(pw.encode("utf-8"), admin=args.admin)
+        unlocked = auth.unlock_privdisk()
+        print(f"PrivDisk unlocked on {args.device}.")
+        if platform.system() == "Linux":
+            print(
+                "Tip: If LUN 1 does not auto-mount, run: "
+                "for h in /sys/class/scsi_host/host*/scan; do echo '- - -' | sudo tee $h; done"
+            )
+        unlocked.force_disconnect()
+        return 0
+    except Exception:
+        if transport.is_open:
+            transport.close()
+        raise
+
+
+def _cmd_lock(args: argparse.Namespace) -> int:
+    transport = _open_transport(args.device, mock=args.mock)
+    connected = DisconnectedDevice().connect(transport)
+    try:
+        from anchuan_sccii.protocol.cdb import build_logout_sd
+
+        cmd = build_logout_sd()
+        resp = transport.execute(cmd.cdb, direction=cmd.direction)
+        if not resp.ok:
+            print(f"Error: LogoutSD failed (status=0x{resp.status:02x})", file=sys.stderr)
+            return 1
+        print(f"PrivDisk locked (LogoutSD sent) on {args.device}.")
+        return 0
+    finally:
+        connected.disconnect()
 
 
 def _cmd_parse_capture(args: argparse.Namespace) -> int:
@@ -122,7 +206,7 @@ def _cmd_spec(args: argparse.Namespace) -> int:
     print(f"Windows IOCTL  : {PROTOCOL_SPEC_SUMMARY['windows_ioctl']}")
     print(f"Linux IOCTL    : {PROTOCOL_SPEC_SUMMARY['linux_ioctl']}")
     print(f"Default Timeout: {PROTOCOL_SPEC_SUMMARY['default_timeout_s']}s")
-    print("\nRecovered Vendor SCSI Opcodes (CmdDll.dll):")
+    print("\nRecovered Vendor SCSI Opcodes (CmdDll.dll & DiskImage.dll):")
     vendor_ops = PROTOCOL_SPEC_SUMMARY["vendor_opcodes"]
     assert isinstance(vendor_ops, dict)
     for op, desc in vendor_ops.items():
@@ -143,11 +227,33 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    probe_p = subparsers.add_parser("probe", help="Read-only INQUIRY + firmware/SD state probe.")
+    probe_p = subparsers.add_parser("probe", help="Read-only INQUIRY + firmware/SN/finger/auth probe.")
     probe_p.add_argument("device", help=r"Device path (Linux: /dev/sg2, Windows: \\.\E:)")
     probe_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport for offline testing.")
     probe_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     probe_p.set_defaults(func=_cmd_probe)
+
+    finger_p = subparsers.add_parser("finger", help="Biometric sensor polling and verification status.")
+    finger_p.add_argument("action", choices=["detect", "auth-status"], help="Biometric action to run.")
+    finger_p.add_argument("device", help=r"Device path (Linux: /dev/sg2, Windows: \\.\E:)")
+    finger_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
+    finger_p.add_argument("--poll", action="store_true", help="Poll until finger is detected or max-polls reached.")
+    finger_p.add_argument("--max-polls", type=int, default=20, help="Maximum poll attempts when --poll is set.")
+    finger_p.add_argument("--interval", type=float, default=0.25, help="Seconds between polls.")
+    finger_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    finger_p.set_defaults(func=_cmd_finger)
+
+    unlock_p = subparsers.add_parser("unlock", help="Authenticate and unlock PrivDisk (LUN 1).")
+    unlock_p.add_argument("device", help=r"Device path (Linux: /dev/sg2, Windows: \\.\E:)")
+    unlock_p.add_argument("--password", default=None, help="Password (prompts interactively if omitted).")
+    unlock_p.add_argument("--admin", action="store_true", help="Use VerifyAdminPassword (0xFB 0x40).")
+    unlock_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
+    unlock_p.set_defaults(func=_cmd_unlock)
+
+    lock_p = subparsers.add_parser("lock", help="Lock PrivDisk via LogoutSD (0xFB 0x25).")
+    lock_p.add_argument("device", help=r"Device path (Linux: /dev/sg2, Windows: \\.\E:)")
+    lock_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
+    lock_p.set_defaults(func=_cmd_lock)
 
     parse_p = subparsers.add_parser("parse-capture", help="Decode USBPcap (.pcapng) CBW/CSW SCSI transactions.")
     parse_p.add_argument("capture", type=Path, help="Path to .pcapng or raw USB capture file.")

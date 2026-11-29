@@ -30,7 +30,8 @@ def test_cli_probe_mock_json(capsys: pytest.CaptureFixture[str]) -> None:
     payload = json.loads(capsys.readouterr().out)
     assert payload["vendor"] == "ANCHUAN"
     assert payload["firmware_version"] == "SCCII-FW-2.04"
-    assert payload["privdisk_unlocked"] is False
+    assert payload["auth_verified"] is True
+    assert payload["finger_present"] is True
 
 
 def test_cli_parse_capture_and_missing_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
