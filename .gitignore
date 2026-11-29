@@ -1,0 +1,29 @@
+# Vendor binaries (copyrighted - do not commit raw vendor EXEs/DLLs)
+vendor/*
+!vendor/.gitkeep
+
+# Raw USB captures (may contain enrolled biometric data, PINs, or private disk sectors)
+captures/*.pcapng
+captures/*.pcap
+captures/*.bin
+captures/*.raw
+!captures/.gitkeep
+
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# REA local evidence/cache
+.rea/
+*.evidence.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
