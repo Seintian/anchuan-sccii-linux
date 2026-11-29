@@ -21,6 +21,7 @@ OP_DEVICE_INFO = 0xFC  # 12-byte CDB: Device & firmware info
 # 0xFC subcommands
 SUB_GET_FIRMWARE_VER = 0x00  # GetFirmwareVer (RVA 0x002210)
 SUB_GET_DISK_LUN = 0x02  # GetDiskLun (RVA 0x002070)
+SUB_GET_SN = 0x04  # DiskImage.dll::GetSN (RVA 0x004be0, 16 B IN)
 SUB_GET_DISK_INFO_TABLE = 0x20  # GetDiskInfoTable (RVA 0x002010)
 
 # 0xFB subcommands
@@ -221,6 +222,17 @@ def build_logout_sd() -> ScsiCommand:
         cdb=_cdb12(OP_SECURITY_CTL, SUB_LOGOUT_SD),
         direction=DataDirection.NONE,
         dll_ref="CmdDll.dll::LogoutSD@0x002860",
+    )
+
+
+def build_get_sn() -> ScsiCommand:
+    """Build 12-byte GetSN CDB (`DiskImage.dll::GetSN`, RVA `0x004be0`, 16 B IN)."""
+    return ScsiCommand(
+        name="GetSN",
+        cdb=_cdb12(OP_DEVICE_INFO, SUB_GET_SN),
+        direction=DataDirection.IN,
+        data_in_len=16,
+        dll_ref="DiskImage.dll::GetSN@0x004be0",
     )
 
 

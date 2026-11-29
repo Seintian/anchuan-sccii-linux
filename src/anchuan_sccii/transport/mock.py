@@ -137,6 +137,9 @@ class MockScsiTransport:
             return ScsiResponse(status=SCSI_STATUS_GOOD, data=fw[:data_in_len])
         if subcmd == 0x02:  # GetDiskLun (1 B)
             return ScsiResponse(status=SCSI_STATUS_GOOD, data=bytes([self._lun])[:data_in_len])
+        if subcmd == 0x04:  # DiskImage.dll::GetSN (16 B)
+            sn = b"4B7D0C4B0103B3F4"[:16].ljust(16, b"\x00")
+            return ScsiResponse(status=SCSI_STATUS_GOOD, data=sn[:data_in_len])
         if subcmd == 0x20:  # GetDiskInfoTable (512 B)
             table = bytearray(512)
             table[0:4] = b"SCC2"
@@ -207,7 +210,22 @@ class MockScsiTransport:
             self._pending_exec_cmd = data_out
             return ScsiResponse(status=SCSI_STATUS_GOOD)
         if direction == DataDirection.IN:
-            resp = (b"OK:" + self._pending_exec_cmd).ljust(data_in_len, b"\x00")[:data_in_len]
+            cmd = self._pending_exec_cmd
             self._pending_exec_cmd = b""
+            op = cmd[0] if cmd else -1
+            if op == 0x02:  # DetectFinger -> [0x00, finger_present=1]
+                body = b"\x00\x01"
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op in (0x0C, 0x0D, 0xAA):  # Reboot / CaptureImage / VrfAuth -> [status=0]
+                body = b"\x00"
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0x0E:  # ReadImageChunk -> [status=0] + 256 B synthetic grayscale pixels
+                body = b"\x00" + bytes(range(256))
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0xB0:  # PassThroughCMD -> [status=0] + inner echo
+                body = b"\x00" + cmd[1:]
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            else:
+                resp = (b"OK:" + cmd).ljust(data_in_len, b"\x00")[:data_in_len]
             return ScsiResponse(status=SCSI_STATUS_GOOD, data=resp)
         return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x24, 0x00))
