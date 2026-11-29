@@ -1,0 +1,57 @@
+"""Unit tests for USBPcap CBW/CSW SCSI stream parser."""
+
+from __future__ import annotations
+
+import struct
+
+from anchuan_sccii.protocol.pcap_parser import (
+    CBW_SIGNATURE,
+    CSW_SIGNATURE,
+    classify_cdb,
+    parse_usbpcap_bytes,
+)
+
+
+def _make_cbw(tag: int, xfer_len: int, flags: int, lun: int, cdb: bytes) -> bytes:
+    header = struct.pack("<4sIIBBB", CBW_SIGNATURE, tag, xfer_len, flags, lun, len(cdb))
+    return header + cdb.ljust(16, b"\x00")
+
+
+def _make_csw(tag: int, residue: int = 0, status: int = 0) -> bytes:
+    return struct.pack("<4sIIB", CSW_SIGNATURE, tag, residue, status)
+
+
+def test_classify_vendor_and_standard_cdbs() -> None:
+    assert classify_cdb(b"\x12\x00\x00\x00\x24\x00") == ("INQUIRY", False)
+    assert classify_cdb(b"\xf7" + b"\x00" * 15) == ("VENDOR:SendCosCmd(0xF7)", True)
+    assert classify_cdb(b"\xf8" + b"\x00" * 11) == ("VENDOR:ExecuteCmd(0xF8)", True)
+    assert classify_cdb(b"\xfc\x00" + b"\x00" * 10) == ("VENDOR:GetFirmwareVer", True)
+    assert classify_cdb(b"\xfb\x42" + b"\x00" * 10) == ("VENDOR:UnlockDisk", True)
+    assert classify_cdb(b"\xfb\x13\x55\x00\x00\x00\x01\x00\x00\x00\x00\x00") == ("VENDOR:SetVerifyMethod_ex", True)
+
+
+def test_parse_usbpcap_filters_standard_and_pairs_csw() -> None:
+    stream = (
+        b"\xaa\xbb\xcc\xdd"
+        + _make_cbw(0x1001, 36, 0x80, 0, b"\x12\x00\x00\x00\x24\x00")
+        + _make_csw(0x1001, residue=0, status=0)
+        + _make_cbw(0x1002, 512, 0x80, 2, b"\xfc\x00" + b"\x00" * 10)
+        + _make_csw(0x1002, residue=0, status=0)
+        + _make_cbw(0x1003, 512, 0x00, 1, b"\xfb\x21" + b"\x00" * 10)
+        + _make_csw(0x1003, residue=0, status=1)
+    )
+
+    vendor_only = parse_usbpcap_bytes(stream, include_standard=False)
+    assert len(vendor_only) == 2
+    assert vendor_only[0].label == "VENDOR:GetFirmwareVer"
+    assert vendor_only[0].direction == "IN"
+    assert vendor_only[0].csw_status == 0
+    assert vendor_only[1].label == "VENDOR:VerifyPassword"
+    assert vendor_only[1].direction == "OUT"
+    assert vendor_only[1].csw_status == 1
+
+    all_tx = parse_usbpcap_bytes(stream, include_standard=True)
+    assert len(all_tx) == 3
+    assert all_tx[0].label == "INQUIRY"
+    assert all_tx[0].is_vendor is False
+    assert all_tx[0].to_dict()["tag"] == "0x00001001"
