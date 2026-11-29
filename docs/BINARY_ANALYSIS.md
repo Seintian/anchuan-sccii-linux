@@ -49,11 +49,21 @@ Evidence: [rea_cmddll_exports.json](rea/rea_cmddll_exports.json)
 - `VerifyPassword`, `VerifyAdminPassword`, `SetPassword`, `SetAdminPassword`
 - `GetPublicKey`, `GetSeedKey`, `GetDataKey`, `GetUserInfo`, `WriteUserInfo`
 
-## 4. Next Deep-Dive Steps with REA
+## 4. Deep Static Disassembly Findings (`pefile` + `capstone`)
 
-To recover the exact SCSI CDB byte layouts and `SendCosCmd` APDU framing without guessing:
+Full disassembly of `DEVICEIO.dll` and `CmdDll.dll` (both x86 PE32, `ImageBase = 0x10000000`) recovered the exact low-level transport parameters and vendor SCSI opcodes. See **[PROTOCOL_SPEC.md](PROTOCOL_SPEC.md)** for the complete byte-level specification and RVAs.
 
-1. **Decompile `DEVICEIO.dll::SendDeviceCmd`** (with REA + Ghidra/IDA/Kuna provider) to get the exact `SCSI_PASS_THROUGH_DIRECT` CDB length, timeout, and sense handling.
-2. **Decompile `CmdDll.dll::ExecuteCmd`, `SendCosCmd`, `UnlockDisk`, `LogoutSD`, `GetSDState`, and `SetVerifyMethod_ex`** to extract the exact vendor SCSI opcodes and payload structs.
-3. **Inspect `UserTool.exe`** for the fingerprint enrollment/verification UI callbacks (which likely call `SendCosCmd` or `UnlockDisk` and poll sensor state).
-4. **Cross-check with USBPcap** (`captures/` + `tools/parse_usbpcap_scsi.py`) to verify every byte on the wire.
+### Key Verified Results
+1. **`DEVICEIO.dll::SendDeviceCmd` (RVA `0x0012c0` -> `sub_1720` RVA `0x001720`)**:
+   - Uses `DeviceIoControl` with **`IOCTL_SCSI_PASS_THROUGH` (`0x0004D004`)**, `Length = 0x2C`, `SenseInfoLength = 0x18`, `TimeOutValue = 45s` (`0x2D`), `SenseInfoOffset = 0x30`, `DataBufferOffset = 0x50`, and a 132 KiB (`0x21000`) inline data buffer.
+   - Evaluates sense status via `sub_13a0` (RVA `0x0013a0`): `(SenseKey << 16) | (ASC << 8) | ASCQ == 0`.
+2. **`CmdDll.dll` Vendor SCSI Opcode Families** (all calling thunk `0x10004094 -> DEVICEIO.dll!SendDeviceCmd`):
+   - **`0xFC` (12-byte CDB)**: Device info queries — `GetFirmwareVer` (`FC 00`, 512 B IN), `GetDiskLun` (`FC 02`, 1 B IN), `GetDiskInfoTable` (`FC 20`, 512 B IN).
+   - **`0xFB` (12-byte CDB)**: Auth & PrivDisk control — `EnableHiddenDisk` (`FB 10`), `SetVerifyMethod` (`FB 13 00 ... <mode>`), `SetVerifyMethod_ex` (`FB 13 55 ... <mode>`), `VerifyPassword` (`FB 21`, `sectors*512` OUT), `CheckInSD` (`FB 22`), `LogoutSD` (`FB 25`), `VerifyAdminPassword` (`FB 40`), `UnlockDisk` (`FB 42`), `GetSDState` (`FB 44`, 1 B IN).
+   - **`0xF8` (12-byte CDB)**: Two-phase `ExecuteCmd` tunnel (OUT `inLen` -> IN `512` B; `cdb[6] = 0x57` when `flag == 1`).
+   - **`0xF7` (16-byte CDB)**: Two-phase `SendCosCmd` APDU tunnel (OUT `cmdLen` -> IN `respLen`).
+
+## 5. Remaining Dynamic Verification Steps
+
+1. **Cross-check with USBPcap** (`captures/` + `anchuan-ctl parse-capture`) to confirm the exact 512-byte credential payload format passed to `VerifyPassword` (`FB 21`) and the COS APDU bytes tunneled via `SendCosCmd` (`F7`) during fingerprint enrollment/verification.
+2. **Validate `GetFirmwareVer` (`FC 00`) and `GetDiskInfoTable` (`FC 20`)** response field layouts against live hardware output.
