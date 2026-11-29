@@ -102,7 +102,10 @@ def _cmd_parse_capture(args: argparse.Namespace) -> int:
             f"len={tx.transfer_length:6d} op=0x{tx.opcode:02x} ({tx.label}) cdb={tx.cdb.hex(' ')}"
         )
         if tx.csw_offset is not None and tx.csw_status is not None:
-            print(f"  [CSW @0x{tx.csw_offset:08x}] tag=0x{tx.tag:08x} status=0x{tx.csw_status:02x} residue={tx.csw_residue}")
+            print(
+                f"  [CSW @0x{tx.csw_offset:08x}] tag=0x{tx.tag:08x} "
+                f"status=0x{tx.csw_status:02x} residue={tx.csw_residue}"
+            )
 
     print(f"\nSummary: {len(transactions)} transaction(s) shown ({vendor_count} vendor SCSI command(s)).")
     return 0

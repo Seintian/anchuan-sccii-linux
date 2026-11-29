@@ -75,8 +75,14 @@ def build_execute_cmd_cdb(*, flag: int = 0) -> bytes:
 def parse_cos_response(raw: bytes, *, strip_trailing_zeros: bool = True) -> CosResponse:
     """Extract (data, SW1, SW2) from a raw SendCosCmd Phase 2 response buffer."""
     trimmed = raw.rstrip(b"\x00") if strip_trailing_zeros else raw
-    # Preserve trailing 0x00 if it is SW2 of 0x90 0x00
-    if strip_trailing_zeros and len(raw) >= len(trimmed) + 1 and trimmed and raw[len(trimmed)] == 0x00:
+    # Preserve trailing 0x00 when it is SW2 of ISO 7816-4 SW=0x9000
+    if (
+        strip_trailing_zeros
+        and trimmed
+        and trimmed[-1] == 0x90
+        and len(raw) > len(trimmed)
+        and raw[len(trimmed)] == 0x00
+    ):
         trimmed = raw[: len(trimmed) + 1]
     if len(trimmed) < 2:
         raise ProtocolError(f"COS response too short to contain SW1/SW2 ({len(trimmed)} bytes).")
