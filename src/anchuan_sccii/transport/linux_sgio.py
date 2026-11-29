@@ -13,35 +13,56 @@ SG_DXFER_NONE = -1
 SG_DXFER_TO_DEV = -2
 SG_DXFER_FROM_DEV = -3
 SENSE_BUF_LEN = 32
+DRIVER_OK = 0x00
+DRIVER_SENSE = 0x08
 
 
-class _SgIoHdr(ctypes.Structure):
-    """Linux <scsi/sg.h> sg_io_hdr_t structure."""
+class SgIoHdr(ctypes.Structure):
+    """Linux <scsi/sg.h> `struct sg_io_hdr` (88 bytes on 64-bit LP64 x86_64/aarch64).
+
+    Exact LP64 field offsets verified against Linux UAPI `<scsi/sg.h>`:
+      0: interface_id (int32)       4: dxfer_direction (int32)
+      8: cmd_len (uint8)            9: mx_sb_len (uint8)
+     10: iovec_count (uint16)      12: dxfer_len (uint32)
+     16: dxferp (void*)            24: cmdp (void*)
+     32: sbp (void*)               40: timeout (uint32)
+     44: flags (uint32)            48: pack_id (int32)
+     [52..55: 4-byte natural alignment padding before usr_ptr]
+     56: usr_ptr (void*)           64: status (uint8)
+     65: masked_status (uint8)     66: msg_status (uint8)
+     67: sb_len_wr (uint8)         68: host_status (uint16)
+     70: driver_status (uint16)    72: resid (int32)
+     76: duration (uint32)         80: info (uint32)
+     [84..87: 4-byte trailing struct padding -> sizeof == 88]
+    """
 
     _fields_ = [
-        ("interface_id", ctypes.c_int),
-        ("dxfer_direction", ctypes.c_int),
-        ("cmd_len", ctypes.c_ubyte),
-        ("mx_sb_len", ctypes.c_ubyte),
-        ("iovec_count", ctypes.c_ushort),
-        ("dxfer_len", ctypes.c_uint),
+        ("interface_id", ctypes.c_int32),
+        ("dxfer_direction", ctypes.c_int32),
+        ("cmd_len", ctypes.c_uint8),
+        ("mx_sb_len", ctypes.c_uint8),
+        ("iovec_count", ctypes.c_uint16),
+        ("dxfer_len", ctypes.c_uint32),
         ("dxferp", ctypes.c_void_p),
         ("cmdp", ctypes.c_void_p),
         ("sbp", ctypes.c_void_p),
-        ("timeout", ctypes.c_uint),
-        ("flags", ctypes.c_uint),
-        ("pack_id", ctypes.c_int),
+        ("timeout", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("pack_id", ctypes.c_int32),
         ("usr_ptr", ctypes.c_void_p),
-        ("status", ctypes.c_ubyte),
-        ("masked_status", ctypes.c_ubyte),
-        ("msg_status", ctypes.c_ubyte),
-        ("sb_len_wr", ctypes.c_ubyte),
-        ("host_status", ctypes.c_ushort),
-        ("driver_status", ctypes.c_ushort),
-        ("resid", ctypes.c_int),
-        ("duration", ctypes.c_uint),
-        ("info", ctypes.c_uint),
+        ("status", ctypes.c_uint8),
+        ("masked_status", ctypes.c_uint8),
+        ("msg_status", ctypes.c_uint8),
+        ("sb_len_wr", ctypes.c_uint8),
+        ("host_status", ctypes.c_uint16),
+        ("driver_status", ctypes.c_uint16),
+        ("resid", ctypes.c_int32),
+        ("duration", ctypes.c_uint32),
+        ("info", ctypes.c_uint32),
     ]
+
+
+_SgIoHdr = SgIoHdr
 
 
 class LinuxSgIoTransport:
@@ -123,6 +144,15 @@ class LinuxSgIoTransport:
             fcntl.ioctl(self._fd, SG_IO, hdr)
         except OSError as exc:
             raise TransportError(f"SG_IO ioctl failed on {self._device_path!r}: {exc}") from exc
+
+        if hdr.host_status != 0:
+            raise TransportError(
+                f"SG_IO host adapter error on {self._device_path!r}: host_status=0x{hdr.host_status:04x}"
+            )
+        if (hdr.driver_status & 0x0F) not in (DRIVER_OK, DRIVER_SENSE):
+            raise TransportError(
+                f"SG_IO driver error on {self._device_path!r}: driver_status=0x{hdr.driver_status:04x}"
+            )
 
         received = (
             data_buf.raw[: max(0, dxfer_len - hdr.resid)]
