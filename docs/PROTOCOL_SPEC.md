@@ -153,6 +153,13 @@ The exact internal structure of the 512-byte credential block (e.g., plaintext/U
 - **`UnlockDisk` (`FB 42 ...`)** / **`EnableHiddenDisk` (`FB 10 ...`)** / **`LogoutSD` (`FB 25 ...`)** **[OBSERVED]**:
   - Zero-payload control commands toggling PrivDisk / hidden partition access after authentication **[INFERRED]**.
 
+### 5.3 Hardware Idle Auto-Lock & Unexpected USB Disconnect **[OBSERVED ON HARDWARE]**
+
+- **Observed Hardware Behavior**: After an idle period, the USB stick firmware may autonomously lock PrivDisk (`LUN 1`) and/or reset its USB connection. Once auto-locked, `LUN 1` disappears / becomes unmountable until the user re-authenticates (placing their fingerprint on the sensor or re-verifying password).
+- **Firmware / `CmdDll.dll` Support**:
+  - `CmdDll.dll` has **no** dedicated keepalive/heartbeat export; instead, `GetSDState` (`FB 44`, RVA `0x002730`) polls the live 1-byte lock state, and `TestReady` (`00`, RVA `0x0036a0`) checks media readiness **[OBSERVED]**.
+  - On Linux, the userspace session layer (`anchuan_sccii.session.UnlockedPrivDisk.ensure_unlocked()`) polls `GetSDState` and raises `SessionExpiredError` (auto-lock) or `DeviceDisconnectedError` (USB reset), enabling deterministic state downgrade back to `ConnectedDevice` or `DisconnectedDevice` for clean re-authentication.
+
 ---
 
 ## 6. Cross-Platform Linux Mapping

@@ -55,3 +55,9 @@ Expected Linux device nodes:
 - `/dev/sgX` (one SCSI Generic node per LUN — target LUN 2 or LUN 0 for vendor SCSI commands)
 - `/dev/sdX` (public disk, and PrivDisk once unlocked + rescanned)
 - `/dev/srX` (virtual CD-ROM `UserTool`)
+
+## 3. Observed Hardware Idle Auto-Lock & Reset Behavior
+
+- **Idle Auto-Lock**: After a period of inactivity, the firmware autonomously locks PrivDisk (`LUN 1`) and may momentarily disconnect/re-enumerate on the USB bus (including `LUN 2`).
+- **Recovery Requirement**: The user must touch the fingerprint sensor again (or re-authenticate via `VerifyPassword` + `UnlockDisk`) for `LUN 1` to become mountable again.
+- **Linux Driver Implication**: Always unmount `LUN 1` cleanly before idle timeout or handle unexpected `ENODEV`/`EIO` transport errors gracefully (`DeviceDisconnectedError` / `SessionExpiredError`).
