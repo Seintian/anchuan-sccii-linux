@@ -44,3 +44,11 @@ class InvalidDeviceStateError(AnchuanError):
 
 class AuthenticationError(AnchuanError):
     """Device rejected authentication credentials or verification mode."""
+
+
+class SessionExpiredError(AnchuanError):
+    """Hardware auto-locked the PrivDisk after idle timeout; re-authentication is required."""
+
+
+class DeviceDisconnectedError(TransportError):
+    """Underlying USB/SCSI device vanished or reset unexpectedly during an active session."""
