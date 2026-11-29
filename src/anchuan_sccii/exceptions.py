@@ -1,0 +1,46 @@
+"""Custom exception hierarchy for anchuan-sccii."""
+
+from __future__ import annotations
+
+
+class AnchuanError(Exception):
+    """Base exception for all Anchuan SCCII driver and protocol errors."""
+
+
+class TransportError(AnchuanError):
+    """Low-level OS / SCSI transport failure (open, ioctl, timeout, closed handle)."""
+
+
+class ScsiCommandError(AnchuanError):
+    """Non-zero SCSI status or sense error returned by the device."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cdb: bytes = b"",
+        status: int = 0,
+        sense: bytes = b"",
+        sense_key: int = 0,
+        asc: int = 0,
+        ascq: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.cdb = cdb
+        self.status = status
+        self.sense = sense
+        self.sense_key = sense_key
+        self.asc = asc
+        self.ascq = ascq
+
+
+class ProtocolError(AnchuanError):
+    """Malformed CDB, response payload, COS frame, or USBPcap capture data."""
+
+
+class InvalidDeviceStateError(AnchuanError):
+    """Attempted a session transition that is invalid for the current device state."""
+
+
+class AuthenticationError(AnchuanError):
+    """Device rejected authentication credentials or verification mode."""
