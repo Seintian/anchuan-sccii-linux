@@ -82,3 +82,147 @@ def test_cli_finger_info_and_enroll_mock(capsys: pytest.CaptureFixture[str]) -> 
     enroll_json = json.loads(capsys.readouterr().out)
     assert enroll_json["enrolled"] is True
     assert len(enroll_json["steps"]) == 6
+
+
+def test_cli_validation_and_top_level_error_handling(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Invalid --user-id (non-hex and wrong length)
+    assert cli.main(["finger", "delete", "/dev/sg2", "--mock", "--user-id", "ZZZZ"]) == 1
+    assert "user-id" in capsys.readouterr().err.lower()
+
+    assert cli.main(["finger", "enroll", "/dev/sg2", "--mock", "--user-id", "0102"]) == 1
+    assert "user-id" in capsys.readouterr().err.lower()
+
+    # Invalid --interval and --max-polls
+    assert cli.main(["finger", "detect", "/dev/sg2", "--mock", "--interval", "-0.5"]) == 1
+    assert "interval" in capsys.readouterr().err.lower()
+
+    assert cli.main(["finger", "detect", "/dev/sg2", "--mock", "--max-polls", "0"]) == 1
+    assert "max-polls" in capsys.readouterr().err.lower()
+
+    assert cli.main(["unlock", "/dev/sg2", "--mock", "--method", "finger", "--interval", "-1"]) == 1
+    assert "interval" in capsys.readouterr().err.lower()
+
+    assert cli.main(["unlock", "/dev/sg2", "--mock", "--method", "finger", "--max-polls", "0"]) == 1
+    assert "max-polls" in capsys.readouterr().err.lower()
+
+    # Top-level KeyboardInterrupt (130), OSError (1), unexpected RuntimeError (1)
+    monkeypatch.setattr(cli, "discover_linux_devices", lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert cli.main(["discover"]) == 130
+    assert "interrupted" in capsys.readouterr().err.lower()
+
+    monkeypatch.setattr(cli, "discover_linux_devices", lambda: (_ for _ in ()).throw(OSError("sysfs I/O failure")))
+    assert cli.main(["discover"]) == 1
+    assert "sysfs I/O failure" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli, "discover_linux_devices", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert cli.main(["discover"]) == 1
+    assert "Unexpected error: boom" in capsys.readouterr().err
+
+
+def test_cli_unlock_lock_json_and_failure_paths(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from anchuan_sccii.transport.base import DataDirection, ScsiResponse
+    from anchuan_sccii.transport.mock import MockScsiTransport
+
+    # unlock --admin with default --method checkin switches to verify-admin-password and emits JSON
+    assert cli.main(["unlock", "/dev/sg2", "--mock", "--admin", "--password", "secret123", "--json"]) == 0
+    u_data = json.loads(capsys.readouterr().out)
+    assert u_data["unlocked"] is True
+    assert u_data["method"] == "verify-admin-password"
+
+    # lock --json
+    assert cli.main(["lock", "/dev/sg2", "--mock", "--json"]) == 0
+    l_data = json.loads(capsys.readouterr().out)
+    assert l_data["locked"] is True
+
+    # unlock failure (wrong password) closes transport and exits 1
+    bad_mock = MockScsiTransport(device_path="/dev/sg2", expected_password=b"secret123")
+    monkeypatch.setattr(cli, "_open_transport", lambda _dev, *, mock: bad_mock)
+    assert cli.main(["unlock", "/dev/sg2", "--mock", "--method", "password", "--password", "wrong"]) == 1
+    assert bad_mock.is_open is False
+    assert "Error:" in capsys.readouterr().err
+
+    # lock LogoutSD failure exits 1
+    class _FailLogoutMock(MockScsiTransport):
+        def execute(
+            self,
+            cdb: bytes,
+            direction: DataDirection = DataDirection.NONE,
+            data_out: bytes = b"",
+            data_in_len: int = 0,
+            timeout_ms: int = 45_000,
+        ) -> ScsiResponse:
+            if cdb[:2] == b"\xfb\x25":
+                return ScsiResponse(status=0x02, sense=b"\x70\x00\x05" + b"\x00" * 15)
+            return super().execute(
+                cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
+            )
+
+    monkeypatch.setattr(cli, "_open_transport", lambda _dev, *, mock: _FailLogoutMock(device_path="/dev/sg2"))
+    assert cli.main(["lock", "/dev/sg2", "--mock", "--json"]) == 1
+    fail_lock = json.loads(capsys.readouterr().out)
+    assert fail_lock["locked"] is False
+
+
+def test_cli_finger_poll_timeout_and_text_modes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from anchuan_sccii.transport.mock import MockScsiTransport
+
+    # finger detect --poll timeout exits 1 (both text and JSON)
+    def _no_finger_mock(_dev: str, *, mock: bool) -> MockScsiTransport:
+        t = MockScsiTransport(device_path="/dev/sg2")
+        t.finger_present = False
+        return t
+
+    monkeypatch.setattr(cli, "_open_transport", _no_finger_mock)
+    assert cli.main(["finger", "detect", "/dev/sg2", "--mock", "--poll", "--max-polls", "2", "--interval", "0"]) == 1
+    assert "NONE" in capsys.readouterr().out
+
+    assert (
+        cli.main(["finger", "detect", "/dev/sg2", "--mock", "--poll", "--max-polls", "1", "--interval", "0", "--json"])
+        == 1
+    )
+    poll_row = json.loads(capsys.readouterr().out.strip())
+    assert poll_row["finger_present"] is False
+
+    # finger enroll --poll --json timeout exits 1 with valid JSON
+    assert (
+        cli.main(["finger", "enroll", "/dev/sg2", "--mock", "--poll", "--max-polls", "1", "--interval", "0", "--json"])
+        == 1
+    )
+    enroll_timeout = json.loads(capsys.readouterr().out)
+    assert enroll_timeout["enrolled"] is False
+    assert "Timed out" in enroll_timeout["error"]
+
+    # Text modes for auth-status, enroll-state, list (non-empty + empty), verify, and delete --json
+    def _empty_fingers_mock(_dev: str, *, mock: bool) -> MockScsiTransport:
+        t = MockScsiTransport(device_path="/dev/sg2")
+        t.enrolled_fingers = []
+        return t
+
+    monkeypatch.setattr(cli, "_open_transport", lambda _dev, *, mock: MockScsiTransport(device_path="/dev/sg2"))
+    assert cli.main(["finger", "auth-status", "/dev/sg2", "--mock"]) == 0
+    assert "VrfAuth: LOCKED" in capsys.readouterr().out
+
+    assert cli.main(["finger", "enroll-state", "/dev/sg2", "--mock"]) == 0
+    assert "EnrollState: ENROLLED" in capsys.readouterr().out
+
+    assert cli.main(["finger", "list", "/dev/sg2", "--mock"]) == 0
+    assert "admin_thumb" in capsys.readouterr().out
+
+    assert cli.main(["finger", "verify", "/dev/sg2", "--mock"]) == 0
+    assert "VerifyFinger: MATCH" in capsys.readouterr().out
+
+    assert (
+        cli.main(["finger", "delete", "/dev/sg2", "--mock", "--user-id", "01020304", "--finger-id", "0", "--json"]) == 0
+    )
+    del_json = json.loads(capsys.readouterr().out)
+    assert del_json["deleted"] is True
+
+    monkeypatch.setattr(cli, "_open_transport", _empty_fingers_mock)
+    assert cli.main(["finger", "list", "/dev/sg2", "--mock"]) == 0
+    assert "No enrolled fingerprints." in capsys.readouterr().out

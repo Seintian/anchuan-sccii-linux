@@ -84,7 +84,12 @@ def test_biometric_commands_against_mock() -> None:
     assert t.history[-2].data_out == bytes([BIO_OP_DETECT_FINGER])
 
     auth_resp = verify_auth_status(t)
-    assert auth_resp.ok
+    assert not auth_resp.ok
+    assert auth_resp.status == 1
+
+    t.authenticated = True
+    auth_resp_ok = verify_auth_status(t)
+    assert auth_resp_ok.ok
 
     cap_resp = capture_finger_image_poll(t)
     assert cap_resp.ok
@@ -100,9 +105,14 @@ def test_biometric_commands_against_mock() -> None:
     reb_resp = reboot_device(t)
     assert reb_resp.ok
     assert t.history[-2].data_out == b"\x0c123456"
+    assert t.authenticated is False
 
     with pytest.raises(ProtocolError, match="must not be empty"):
         pass_through_cmd(t, b"")
+    with pytest.raises(ProtocolError, match="offset"):
+        read_finger_image_chunk(t, 256, 0)
+    with pytest.raises(ProtocolError, match="offset"):
+        read_finger_image_chunk(t, 0, -1)
 
 
 def test_execute_cmd_ext_empty_body_error() -> None:
@@ -252,3 +262,47 @@ def test_cli_new_finger_actions(capsys: pytest.CaptureFixture[str]) -> None:
 
     assert cli_main(["finger", "delete", "mock://dev", "--mock", "--user-id", "01020304", "--finger-id", "0"]) == 0
     assert "OK" in capsys.readouterr().out
+
+
+def test_biometric_error_paths_and_status_checks() -> None:
+    class _CustomBioMock(MockScsiTransport):
+        def __init__(self, body: bytes) -> None:
+            super().__init__()
+            self._custom_body = body
+
+        def _handle_0xf8_exec(self, direction: DataDirection, data_out: bytes, data_in_len: int) -> ScsiResponse:
+            if direction == DataDirection.OUT:
+                return ScsiResponse(status=0)
+            frame = (len(self._custom_body).to_bytes(2, "big") + self._custom_body).ljust(data_in_len, b"\x00")
+            return ScsiResponse(status=0, data=frame[:data_in_len])
+
+    # detect_finger with non-zero status + non-zero payload must report finger_present=False
+    t_err_fp = _CustomBioMock(b"\x01\x01")
+    t_err_fp.open()
+    fp = detect_finger(t_err_fp)
+    assert fp.status == 1
+    assert fp.finger_present is False
+
+    # list_fingers non-zero status -> ProtocolError
+    with pytest.raises(ProtocolError, match="ListFingers"):
+        list_fingers(t_err_fp)
+
+    # get_module_config non-zero status and truncated payload -> ProtocolError
+    with pytest.raises(ProtocolError, match="GetModuleConfig.*failed"):
+        get_module_config(t_err_fp)
+
+    t_short_cfg = _CustomBioMock(b"\x00" + b"\xaa" * 10)
+    t_short_cfg.open()
+    with pytest.raises(ProtocolError, match="expected >=64"):
+        get_module_config(t_short_cfg)
+
+    # uint8 validation bounds
+    t = MockScsiTransport()
+    t.open()
+    uid = b"\x01\x02\x03\x04"
+    with pytest.raises(ProtocolError, match="uint8"):
+        update_finger_info(t, uid, 256, 0, "bad")
+    with pytest.raises(ProtocolError, match="uint8"):
+        delete_finger(t, uid, -1)
+    with pytest.raises(ProtocolError, match="uint8"):
+        enroll_finger_commit(t, uid, 0, 256, "bad")

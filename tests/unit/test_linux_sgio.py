@@ -119,3 +119,74 @@ def test_linux_sgio_execute_directions_and_errors(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(ioctl=fake_ioctl_driver_err))
     with pytest.raises(TransportError, match="driver_status=0x0004"):
         t.execute(b"\x00" * 6, direction=DataDirection.NONE)
+
+    # DRIVER_SENSE (0x08) with Check Condition (0x02) must return populated sense without raising
+    def fake_ioctl_driver_sense(fd: int, req: int, hdr: SgIoHdr) -> int:
+        hdr.status = 0x02
+        hdr.driver_status = 0x08
+        hdr.sb_len_wr = 18
+        sbuf = (ctypes.c_char * 18).from_address(hdr.sbp)
+        sbuf[0:18] = bytes([0x70, 0x00, 0x05]) + b"\x00" * 9 + bytes([0x24, 0x00]) + b"\x00" * 4
+        return 0
+
+    monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(ioctl=fake_ioctl_driver_sense))
+    resp_sense = t.execute(b"\xfb\x21" + b"\x00" * 10, direction=DataDirection.NONE)
+    assert resp_sense.status == 0x02
+    assert resp_sense.ok is False
+    assert len(resp_sense.sense) == 18
+    assert resp_sense.sense_key == 0x05
+    assert resp_sense.asc == 0x24
+
+
+def test_linux_sgio_open_validation_and_error_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+    import os
+
+    # Closed transport & parameter validation
+    t_closed = LinuxSgIoTransport("/dev/sg2")
+    with pytest.raises(TransportError, match="not open"):
+        t_closed.execute(b"\x00" * 6)
+
+    t_closed._fd = 7
+    with pytest.raises(TransportError, match="Invalid CDB length"):
+        t_closed.execute(b"")
+    with pytest.raises(TransportError, match="Invalid data_in_len"):
+        t_closed.execute(b"\x12\x00\x00\x00\x24\x00", direction=DataDirection.IN, data_in_len=-1)
+    with pytest.raises(TransportError, match="Invalid timeout_ms"):
+        t_closed.execute(b"\x00" * 6, timeout_ms=-1)
+    t_closed._fd = None
+
+    # EROFS fallback failure
+    def fake_open_erofs_then_eacces(_path: str, flags: int) -> int:
+        if flags & os.O_RDWR:
+            raise OSError(errno.EROFS, "Read-only file system")
+        raise OSError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(os, "open", fake_open_erofs_then_eacces)
+    with pytest.raises(TransportError, match="read-only Linux SG device"):
+        LinuxSgIoTransport("/dev/sr0").open()
+
+    # Non-EROFS open failure
+    monkeypatch.setattr(os, "open", lambda _p, _f: (_ for _ in ()).throw(OSError(errno.ENOENT, "No such file")))
+    with pytest.raises(TransportError, match="Failed to open Linux SG device"):
+        LinuxSgIoTransport("/dev/sg99").open()
+
+    # Context manager, idempotent open, and non-EPERM ioctl error on /dev/sg2
+    closed_fds: list[int] = []
+    monkeypatch.setattr(os, "open", lambda _p, _f: 55)
+    monkeypatch.setattr(os, "close", lambda fd: closed_fds.append(fd))
+    monkeypatch.setitem(
+        sys.modules,
+        "fcntl",
+        types.SimpleNamespace(
+            ioctl=lambda _fd, _req, _hdr: (_ for _ in ()).throw(OSError(errno.ENODEV, "No such device"))
+        ),
+    )
+
+    with LinuxSgIoTransport("/dev/sg2") as t_ctx:
+        t_ctx.open()  # idempotent
+        assert t_ctx.is_open is True
+        with pytest.raises(TransportError, match="SG_IO ioctl failed on '/dev/sg2'"):
+            t_ctx.execute(b"\x00" * 6)
+    assert closed_fds == [55]
+    assert t_ctx.is_open is False

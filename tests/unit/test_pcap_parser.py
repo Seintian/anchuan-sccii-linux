@@ -55,3 +55,27 @@ def test_parse_usbpcap_filters_standard_and_pairs_csw() -> None:
     assert all_tx[0].label == "INQUIRY"
     assert all_tx[0].is_vendor is False
     assert all_tx[0].to_dict()["tag"] == "0x00001001"
+
+
+def test_pcap_parser_duplicate_tag_fifo_and_cursor_advance() -> None:
+    assert classify_cdb(b"") == ("EMPTY", True)
+    assert classify_cdb(b"\xee\x01") == ("VENDOR/UNKNOWN(0xee)", True)
+    assert classify_cdb(b"\xf8\x00\x00\x00\x00\x00\x57\x00\x00\x00\x00\x00") == ("VENDOR:ExecuteCmd(0xF8,write)", True)
+
+    # Duplicate tag 0x5555 must pair FIFO with its two CSWs
+    # Also embed b"USBC" inside a CDB payload to verify cursor advances by CBW_SIZE (no false match)
+    cdb_with_sig = b"\xf8\x00" + b"USBC" + b"\x00" * 6
+    stream = (
+        _make_cbw(0x5555, 512, 0x00, 2, cdb_with_sig)
+        + _make_cbw(0x5555, 1, 0x80, 2, b"\xfb\x44" + b"\x00" * 10)
+        + _make_csw(0x5555, residue=0, status=0)
+        + _make_csw(0x5555, residue=4, status=1)
+    )
+    txs = parse_usbpcap_bytes(stream, include_standard=False)
+    assert len(txs) == 2
+    assert txs[0].opcode == 0xF8
+    assert txs[0].csw_status == 0
+    assert txs[0].csw_residue == 0
+    assert txs[1].label == "VENDOR:GetSDState"
+    assert txs[1].csw_status == 1
+    assert txs[1].csw_residue == 4

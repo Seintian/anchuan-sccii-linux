@@ -110,7 +110,7 @@ def test_linux_sgio_open_erofs_fallback(monkeypatch: pytest.MonkeyPatch) -> None
     transport.open()
     assert transport.is_open is True
     assert len(calls) == 2
-    assert calls[1][1] & os.O_RDONLY == os.O_RDONLY
+    assert (calls[1][1] & os.O_ACCMODE) == os.O_RDONLY
     transport.close()
     assert closed == [42]
     assert transport.is_open is False
@@ -132,3 +132,42 @@ def test_linux_sgio_eperm_actionable_error(monkeypatch: pytest.MonkeyPatch) -> N
     with pytest.raises(TransportError, match="modprobe sg"):
         transport.execute(bytes([0xFC] + [0] * 11), direction=DataDirection.IN, data_in_len=512)
     transport.close()
+
+
+def test_discovery_edge_cases_and_non_linux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import platform
+
+    from anchuan_sccii.discovery import AnchuanDeviceInfo, ScsiLunInfo
+
+    # Empty luns -> control_lun and control_device are None
+    empty_dev = AnchuanDeviceInfo("1-1", "abcd", "1000", "host0", (), True)
+    assert empty_dev.control_lun is None
+    assert empty_dev.control_device is None
+
+    # Fallback when LUN 2 / CD-ROM is absent -> picks first LUN
+    lun0 = ScsiLunInfo("1:0:0:0", "host1", 0, 0, "public-disk", "USB", "Flash Drive", "/dev/sdb", "/dev/sg0")
+    no_cdrom = AnchuanDeviceInfo("1-1", "abcd", "1000", "host1", (lun0,), True)
+    assert no_cdrom.control_lun == lun0
+    assert no_cdrom.control_device == "/dev/sg0"
+
+    # Malformed SCSI IDs, dangling symlink, non-integer type, and /sys/class/scsi_generic built-in sg
+    sysfs = _build_fake_sysfs(tmp_path, with_sg=False)
+    (sysfs / "class" / "scsi_generic").mkdir(parents=True)
+    scsi_class = sysfs / "class" / "scsi_device"
+    (scsi_class / "malformed").mkdir()
+    (scsi_class / "a:b:c:d").mkdir()
+    dangling = scsi_class / "9:0:0:0"
+    dangling.mkdir()
+    os.symlink(tmp_path / "does_not_exist", dangling / "device")
+    # Overwrite type on LUN 0 with non-integer
+    lun0_target = (scsi_class / "1:0:0:0" / "device").resolve()
+    (lun0_target / "type").write_text("not_an_int\n", encoding="utf-8")
+
+    devices = discover_linux_devices(sysfs_root=sysfs)
+    assert len(devices) == 1
+    assert devices[0].sg_module_loaded is True
+    assert devices[0].luns[0].scsi_type == -1
+
+    # Non-Linux host with default /sys returns []
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    assert discover_linux_devices() == []

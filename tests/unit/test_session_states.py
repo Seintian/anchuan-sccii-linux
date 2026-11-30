@@ -89,3 +89,66 @@ def test_hardware_idle_auto_lock_and_unexpected_disconnect() -> None:
     disconnected = re_unlocked.force_disconnect()
     assert isinstance(disconnected, DisconnectedDevice)
     assert mock.is_open is False
+
+
+def test_session_disconnect_fd_leak_safety_and_context_managers() -> None:
+    from anchuan_sccii.exceptions import ScsiCommandError
+    from anchuan_sccii.transport.base import DataDirection, ScsiResponse
+
+    # connect() failing TestReady must raise ScsiCommandError and close transport
+    not_ready = MockScsiTransport(ready=False)
+    with pytest.raises(ScsiCommandError, match="TestReady"):
+        DisconnectedDevice().connect(not_ready)
+    assert not_ready.is_open is False
+
+    # LogoutSD failing during AuthenticatedDevice.disconnect() and UnlockedPrivDisk.disconnect()
+    # must still close the underlying transport (no FD leak)
+    class _FailingLogoutTransport(MockScsiTransport):
+        def execute(
+            self,
+            cdb: bytes,
+            direction: DataDirection = DataDirection.NONE,
+            data_out: bytes = b"",
+            data_in_len: int = 0,
+            timeout_ms: int = 45_000,
+        ) -> ScsiResponse:
+            if cdb[:2] == b"\xfb\x25":
+                return ScsiResponse(status=0x02, sense=b"\x70\x00\x05" + b"\x00" * 15)
+            return super().execute(
+                cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
+            )
+
+    t1 = _FailingLogoutTransport(expected_password=b"pass")
+    auth = DisconnectedDevice().connect(t1).authenticate(b"pass")
+    with pytest.raises(ScsiCommandError, match="LogoutSD"):
+        auth.disconnect()
+    assert t1.is_open is False
+
+    t2 = _FailingLogoutTransport(expected_password=b"pass")
+    unlocked = DisconnectedDevice().connect(t2).authenticate(b"pass").unlock_privdisk()
+    with pytest.raises(ScsiCommandError, match="LogoutSD"):
+        unlocked.disconnect()
+    assert t2.is_open is False
+
+    # Context managers across ConnectedDevice, AuthenticatedDevice, UnlockedPrivDisk
+    t_cm1 = MockScsiTransport()
+    with DisconnectedDevice().connect(t_cm1) as conn:
+        assert conn.get_serial_number() == b"4B7D0C4B0103B3F4"
+    assert t_cm1.is_open is False
+
+    t_cm2 = MockScsiTransport(expected_password=b"pass")
+    with DisconnectedDevice().connect(t_cm2).authenticate(b"pass") as auth_cm:
+        assert auth_cm.get_disk_lun() == 1
+        assert auth_cm.get_firmware_version().version == "SCCII-FW-2.04"
+        assert auth_cm.get_disk_info_table().startswith(b"SCC2")
+        assert auth_cm.get_serial_number() == b"4B7D0C4B0103B3F4"
+    assert t_cm2.is_open is False
+
+    t_cm3 = MockScsiTransport(expected_password=b"pass")
+    with DisconnectedDevice().connect(t_cm3).authenticate(b"pass").unlock_privdisk() as unl_cm:
+        assert unl_cm.get_disk_lun() == 1
+        assert unl_cm.get_disk_info_table().startswith(b"SCC2")
+        assert unl_cm.get_serial_number() == b"4B7D0C4B0103B3F4"
+        unl_cm.enable_hidden_disk()
+        assert t_cm3.hidden_disk_enabled is True
+    assert t_cm3.is_open is False

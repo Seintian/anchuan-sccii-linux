@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from pathlib import Path
 from unittest.mock import patch
@@ -26,8 +27,9 @@ def test_cli_probe_text_output(capsys: pytest.CaptureFixture[str]) -> None:
     assert rc == 0
     out = capsys.readouterr().out
     assert "Device    : /dev/sg2" in out
-    assert "Firmware" in out
-    assert "VrfAuth   : VERIFIED" in out
+    assert "Firmware  : SCCII-FW-2.04" in out
+    assert "SDState   : LOCKED" in out
+    assert "VrfAuth   : LOCKED" in out
 
 
 def test_cli_finger_unlock_lock_mock(capsys: pytest.CaptureFixture[str]) -> None:
@@ -35,7 +37,9 @@ def test_cli_finger_unlock_lock_mock(capsys: pytest.CaptureFixture[str]) -> None
     assert "PRESENT" in capsys.readouterr().out
 
     assert main(["finger", "auth-status", "/dev/sg2", "--mock", "--json"]) == 0
-    assert '"auth_verified": true' in capsys.readouterr().out
+    auth_payload = json.loads(capsys.readouterr().out)
+    assert auth_payload["auth_verified"] is False
+    assert auth_payload["status"] == "0x01"
 
     assert main(["unlock", "/dev/sg2", "--mock", "--password", "secret123"]) == 0
     assert "unlocked" in capsys.readouterr().out

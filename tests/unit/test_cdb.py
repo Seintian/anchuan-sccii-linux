@@ -117,3 +117,40 @@ def test_response_parsers() -> None:
     assert parse_sd_state(b"\x01").is_unlocked is True
     with pytest.raises(ProtocolError):
         parse_sd_state(b"")
+
+
+def test_calc_trans_key_edge_cases_and_sector_bounds() -> None:
+    import hashlib
+
+    from anchuan_sccii.protocol.cdb import build_get_data_key, build_get_seed_key, calc_trans_key
+
+    seed = bytes([i & 0xFF for i in range(512)])
+
+    # Password with length >= max_len and NO NUL byte must hash password[:max_len], NOT b""
+    long_pw = b"A" * 16
+    key = calc_trans_key(long_pw, seed, max_len=16)
+    empty_key = calc_trans_key(b"", seed, max_len=16)
+    assert key != empty_key
+
+    expected = hashlib.sha256(long_pw + seed).digest()
+    iters = 0
+    for b in expected:
+        iters ^= b
+    for _ in range(iters):
+        expected = hashlib.sha256(long_pw + expected).digest()
+    assert key == expected
+
+    # Embedded NUL byte truncates password at first NUL
+    assert calc_trans_key(b"abc\x00ignored", seed, max_len=16) == calc_trans_key(b"abc", seed, max_len=16)
+
+    # Validation bounds
+    with pytest.raises(ProtocolError, match="max_len"):
+        calc_trans_key(b"pw", seed, max_len=0)
+    with pytest.raises(ProtocolError, match="max_len"):
+        calc_trans_key(b"pw", seed, max_len=256)
+    with pytest.raises(ProtocolError, match="Sector count"):
+        build_get_data_key(0)
+    with pytest.raises(ProtocolError, match="Sector count"):
+        build_get_seed_key(0)
+    with pytest.raises(ProtocolError, match="0xFFFF|65535"):
+        pad_to_sectors(b"\x01" * (65536 * 512))

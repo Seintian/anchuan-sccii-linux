@@ -132,3 +132,71 @@ def test_biometric_auth_strategy_failure_and_timeout() -> None:
     transport.close()
     with pytest.raises(DeviceDisconnectedError):
         connected.authenticate(CheckInSdAuthStrategy(password=b"secret123"))
+
+
+def test_auth_strategy_edge_cases_and_error_mapping() -> None:
+    from anchuan_sccii.exceptions import TransportError
+    from anchuan_sccii.transport.base import DataDirection, ScsiResponse
+
+    # is_admin is read-only False on CheckInSdAuthStrategy and BiometricAuthStrategy
+    assert CheckInSdAuthStrategy(password=b"pw").is_admin is False
+    assert BiometricAuthStrategy().is_admin is False
+
+    # Negative interval_s rejected at construction
+    with pytest.raises(ProtocolError, match="poll interval"):
+        BiometricAuthStrategy(interval_s=-0.1)
+
+    # DirectPasswordAuthStrategy uses extended=False for VERIFY_MODE_PASSWORD (0x5A)
+    t = MockScsiTransport(expected_password=b"secret123")
+    conn = DisconnectedDevice().connect(t)
+    auth = conn.authenticate(
+        DirectPasswordAuthStrategy(password=b"secret123", verify_method=VERIFY_MODE_PASSWORD),
+    )
+    set_vm_cmds = [rec for rec in t.history if rec.cdb[:2] == b"\xfb\x13"]
+    assert len(set_vm_cmds) == 1
+    assert set_vm_cmds[0].cdb[2] == 0x00
+    auth.disconnect()
+
+    # BiometricAuthStrategy wraps ScsiCommandError -> AuthenticationError
+    class _ScsiFailBioTransport(MockScsiTransport):
+        def execute(
+            self,
+            cdb: bytes,
+            direction: DataDirection = DataDirection.NONE,
+            data_out: bytes = b"",
+            data_in_len: int = 0,
+            timeout_ms: int = 45_000,
+        ) -> ScsiResponse:
+            if cdb[0] == 0xF8:
+                return ScsiResponse(status=0x02, sense=b"\x70\x00\x05" + b"\x00" * 15)
+            return super().execute(
+                cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
+            )
+
+    t_scsi = _ScsiFailBioTransport()
+    c_scsi = DisconnectedDevice().connect(t_scsi)
+    with pytest.raises(AuthenticationError, match="Biometric authentication failed"):
+        c_scsi.authenticate(BiometricAuthStrategy(poll=False, set_mode=False))
+    c_scsi.disconnect()
+
+    # BiometricAuthStrategy wraps TransportError during 0xF8 -> DeviceDisconnectedError
+    class _DropBioTransport(MockScsiTransport):
+        def execute(
+            self,
+            cdb: bytes,
+            direction: DataDirection = DataDirection.NONE,
+            data_out: bytes = b"",
+            data_in_len: int = 0,
+            timeout_ms: int = 45_000,
+        ) -> ScsiResponse:
+            if cdb[0] == 0xF8:
+                raise TransportError("USB unplugged")
+            return super().execute(
+                cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
+            )
+
+    t_drop = _DropBioTransport()
+    c_drop = DisconnectedDevice().connect(t_drop)
+    with pytest.raises(DeviceDisconnectedError, match="USB unplugged"):
+        c_drop.authenticate(BiometricAuthStrategy(poll=False, set_mode=False))
+    c_drop.disconnect()

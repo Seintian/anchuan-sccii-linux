@@ -54,8 +54,26 @@ def test_parse_cos_response() -> None:
     assert err.sw == 0x6A82
     assert err.ok is False
 
+    # ISO 7816-4 6X00 status words with trailing zero padding must preserve SW2=0x00
+    for sw1 in (0x61, 0x62, 0x63, 0x67, 0x6A, 0x6C, 0x6D, 0x6E, 0x6F):
+        standalone = parse_cos_response(bytes([sw1, 0x00, 0x00, 0x00]))
+        assert standalone.data == b""
+        assert standalone.sw == (sw1 << 8)
+        assert standalone.ok is False
+
+        with_data = parse_cos_response(b"\xaa\xbb" + bytes([sw1, 0x00, 0x00, 0x00]))
+        assert with_data.data == b"\xaa\xbb"
+        assert with_data.sw == (sw1 << 8)
+
     with pytest.raises(ProtocolError):
         parse_cos_response(b"\x00")
+
+    with pytest.raises(ProtocolError):
+        CosApdu(cla=0x100, ins=0x00).to_bytes()
+    with pytest.raises(ProtocolError):
+        CosApdu(cla=0x00, ins=0x00, le=0).to_bytes()
+    with pytest.raises(ProtocolError):
+        build_execute_cmd_cdb(flag=0x57)
 
 
 def test_send_cos_and_execute_on_mock() -> None:
