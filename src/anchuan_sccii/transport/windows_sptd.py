@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import platform
+from types import TracebackType
 
 from anchuan_sccii.exceptions import TransportError
 from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
@@ -51,12 +52,46 @@ class _ScsiPassThroughDirectWithBuffers(ctypes.Structure):
     ]
 
 
+def _get_kernel32() -> ctypes.WinDLL:
+    """Return kernel32 WinDLL with use_last_error=True and explicit 64-bit-safe signatures."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    kernel32.DeviceIoControl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    ]
+    kernel32.DeviceIoControl.restype = ctypes.c_int
+
+    return kernel32
+
+
 class WindowsSptdTransport:
     """SCSI Pass-Through transport using Windows IOCTL_SCSI_PASS_THROUGH_DIRECT."""
 
     def __init__(self, device_path: str) -> None:
         self._device_path = device_path
         self._handle: int | None = None
+        self._kernel32: ctypes.WinDLL | None = None
 
     @property
     def device_path(self) -> str:
@@ -66,13 +101,25 @@ class WindowsSptdTransport:
     def is_open(self) -> bool:
         return self._handle is not None
 
+    def __enter__(self) -> WindowsSptdTransport:
+        self.open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
     def open(self) -> None:
         if self._handle is not None:
             return
         if platform.system() != "Windows":
             raise TransportError("WindowsSptdTransport can only be used on Windows.")
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _get_kernel32()
         invalid_handle = ctypes.c_void_p(-1).value
         handle = kernel32.CreateFileW(
             self._device_path,
@@ -83,17 +130,20 @@ class WindowsSptdTransport:
             0,
             None,
         )
-        if handle == invalid_handle:
-            err = ctypes.GetLastError()
+        if handle is None or handle == invalid_handle:
+            err = ctypes.get_last_error()
             raise TransportError(f"CreateFileW({self._device_path!r}) failed with WinError {err}.")
+        self._kernel32 = kernel32
         self._handle = int(handle)
 
     def close(self) -> None:
         if self._handle is not None:
             try:
-                ctypes.windll.kernel32.CloseHandle(self._handle)
+                kernel32 = self._kernel32 or _get_kernel32()
+                kernel32.CloseHandle(ctypes.c_void_p(self._handle))
             finally:
                 self._handle = None
+                self._kernel32 = None
 
     def execute(
         self,
@@ -107,6 +157,10 @@ class WindowsSptdTransport:
             raise TransportError(f"Transport for {self._device_path!r} is not open.")
         if not (1 <= len(cdb) <= 16):
             raise TransportError(f"Invalid CDB length: {len(cdb)} (must be 1..16).")
+        if data_in_len < 0:
+            raise TransportError(f"Invalid data_in_len: {data_in_len} (must be >= 0).")
+        if timeout_ms < 0:
+            raise TransportError(f"Invalid timeout_ms: {timeout_ms} (must be >= 0).")
 
         buf = _ScsiPassThroughDirectWithBuffers()
         buf.sptd.Length = ctypes.sizeof(_ScsiPassThroughDirect)
@@ -135,8 +189,9 @@ class WindowsSptdTransport:
             buf.sptd.DataBuffer = 0
 
         bytes_returned = ctypes.c_uint32(0)
-        ok = ctypes.windll.kernel32.DeviceIoControl(
-            self._handle,
+        kernel32 = self._kernel32 or _get_kernel32()
+        ok = kernel32.DeviceIoControl(
+            ctypes.c_void_p(self._handle),
             IOCTL_SCSI_PASS_THROUGH_DIRECT,
             ctypes.byref(buf),
             ctypes.sizeof(buf),
@@ -146,13 +201,20 @@ class WindowsSptdTransport:
             None,
         )
         if not ok:
-            err = ctypes.GetLastError()
+            err = ctypes.get_last_error()
             raise TransportError(f"DeviceIoControl(IOCTL_SCSI_PASS_THROUGH_DIRECT) failed with WinError {err}.")
 
-        received = (
-            data_buf.raw[: buf.sptd.DataTransferLength]
-            if (data_buf is not None and buf.sptd.DataIn == SCSI_IOCTL_DATA_IN)
-            else b""
-        )
-        sense = bytes(buf.SenseBuf)
-        return ScsiResponse(status=buf.sptd.ScsiStatus, data=received, sense=sense)
+        if data_buf is not None and buf.sptd.DataIn == SCSI_IOCTL_DATA_IN:
+            transferred = min(data_in_len, int(buf.sptd.DataTransferLength))
+            received = data_buf.raw[:transferred]
+            residue = max(0, data_in_len - transferred)
+        elif data_buf is not None and buf.sptd.DataIn == SCSI_IOCTL_DATA_OUT:
+            received = b""
+            residue = max(0, len(data_out) - int(buf.sptd.DataTransferLength))
+        else:
+            received = b""
+            residue = 0
+
+        sense_len = min(SENSE_BUF_LEN, int(buf.sptd.SenseInfoLength))
+        sense = bytes(buf.SenseBuf)[:sense_len]
+        return ScsiResponse(status=buf.sptd.ScsiStatus, data=received, sense=sense, residue=residue)

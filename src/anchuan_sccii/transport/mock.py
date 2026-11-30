@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import TracebackType
 
 from anchuan_sccii.exceptions import TransportError
 from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
@@ -83,6 +84,18 @@ class MockScsiTransport:
     @property
     def is_open(self) -> bool:
         return self._is_open
+
+    def __enter__(self) -> MockScsiTransport:
+        self.open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def open(self) -> None:
         self._is_open = True
@@ -203,6 +216,7 @@ class MockScsiTransport:
         if subcmd == 0x23:  # SetPassword (512 B OUT)
             if direction != DataDirection.OUT or len(data_out) == 0 or len(data_out) % 512 != 0:
                 return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x26, 0x00))
+            self._expected_password = data_out.rstrip(b"\x00")
             return ScsiResponse(status=SCSI_STATUS_GOOD)
 
         if subcmd == 0x25:  # LogoutSD
@@ -292,7 +306,22 @@ class MockScsiTransport:
             elif op == 0xFF:  # GetModuleInfo -> [0x00, info ASCII]
                 body = b"\x00ANCHUAN-FP-MOD"
                 resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
-            elif op in (0x05, 0x07, 0x09, 0x0C, 0x0D, 0xAA, 0xAC):  # Single-status-byte commands
+            elif op == 0x05:  # UpdateFingerInfo -> update existing slot record
+                if len(cmd) >= 23:
+                    fid, role, name_16b = cmd[5], cmd[6], cmd[7:23]
+                    self.enrolled_fingers = [(fid, role, name_16b) if e[0] == fid else e for e in self.enrolled_fingers]
+                body = b"\x00"
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0x0C:  # Reboot -> reset session/unlock state
+                self.authenticated = False
+                self.privdisk_unlocked = False
+                self.hidden_disk_enabled = False
+                body = b"\x00"
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op == 0xAA:  # VrfAuth -> [0x00] if authenticated else [0x01]
+                body = b"\x00" if self.authenticated else b"\x01"
+                resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
+            elif op in (0x07, 0x09, 0x0D, 0xAC):  # Single-status-byte commands
                 body = b"\x00"
                 resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
             elif op == 0x0E:  # ReadImageChunk -> [status=0] + 256 B synthetic grayscale pixels

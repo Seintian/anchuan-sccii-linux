@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import platform
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -105,9 +106,12 @@ def _read_text(path: Path) -> str:
 
 
 def _first_child_name(directory: Path) -> str | None:
-    if not directory.is_dir():
+    try:
+        if not directory.is_dir():
+            return None
+        children = sorted(p.name for p in directory.iterdir())
+    except OSError:
         return None
-    children = sorted(p.name for p in directory.iterdir())
     return children[0] if children else None
 
 
@@ -147,6 +151,8 @@ def discover_linux_devices(
     pid: str = ANCHUAN_PID,
 ) -> list[AnchuanDeviceInfo]:
     """Scan Linux sysfs for attached Anchuan SCCII USB Keys and their SCSI LUNs."""
+    if sysfs_root == Path("/sys") and platform.system() != "Linux":
+        return []
     scsi_class = sysfs_root / "class" / "scsi_device"
     if not scsi_class.is_dir():
         return []
@@ -154,15 +160,23 @@ def discover_linux_devices(
     sg_module_loaded = (sysfs_root / "module" / "sg").is_dir() or (sysfs_root / "class" / "scsi_generic").is_dir()
     grouped: dict[str, tuple[str, list[ScsiLunInfo]]] = {}
 
-    for entry in sorted(scsi_class.iterdir(), key=lambda p: p.name):
+    try:
+        entries = sorted(scsi_class.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+
+    for entry in entries:
         parsed = _parse_scsi_id(entry.name)
         if parsed is None:
             continue
         host_name, lun_num = parsed
         dev_link = entry / "device"
-        if not dev_link.exists():
+        try:
+            if not dev_link.exists():
+                continue
+            resolved = dev_link.resolve()
+        except OSError:
             continue
-        resolved = dev_link.resolve()
         usb_dir = _find_usb_ancestor(resolved, vid=vid, pid=pid)
         if usb_dir is None:
             continue
@@ -212,6 +226,11 @@ def resolve_control_device(device: str, *, sysfs_root: Path = Path("/sys")) -> s
     """Resolve `'auto'` to the discovered Anchuan control device path, or return `device` unchanged."""
     if device != "auto":
         return device
+    if sysfs_root == Path("/sys") and platform.system() != "Linux":
+        raise TransportError(
+            f"Auto-discovery ('auto') is only supported on Linux sysfs (current OS: {platform.system()}). "
+            r"Pass an explicit device path (e.g. \\.\E: on Windows)."
+        )
     found = discover_linux_devices(sysfs_root=sysfs_root)
     if not found or found[0].control_device is None:
         raise TransportError(

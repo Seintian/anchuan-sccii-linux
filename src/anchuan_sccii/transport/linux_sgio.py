@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+from types import TracebackType
 
 from anchuan_sccii.exceptions import TransportError
 from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
@@ -81,6 +82,18 @@ class LinuxSgIoTransport:
     def is_open(self) -> bool:
         return self._fd is not None
 
+    def __enter__(self) -> LinuxSgIoTransport:
+        self.open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
     def open(self) -> None:
         if self._fd is not None:
             return
@@ -117,6 +130,10 @@ class LinuxSgIoTransport:
             raise TransportError(f"Transport for {self._device_path!r} is not open.")
         if not (1 <= len(cdb) <= 16):
             raise TransportError(f"Invalid CDB length: {len(cdb)} (must be 1..16).")
+        if data_in_len < 0:
+            raise TransportError(f"Invalid data_in_len: {data_in_len} (must be >= 0).")
+        if timeout_ms < 0:
+            raise TransportError(f"Invalid timeout_ms: {timeout_ms} (must be >= 0).")
 
         try:
             import fcntl
@@ -157,7 +174,7 @@ class LinuxSgIoTransport:
                 raise TransportError(
                     f"SG_IO ioctl failed on {self._device_path!r}: {exc}. "
                     "Linux blocks vendor SCSI opcodes on /dev/sd* and /dev/sr* without CAP_SYS_RAWIO; "
-                    "load the 'sg' driver (`sudo modprobe sg`), install udev/99-anchuan-sccii.rules, "
+                    "load the 'sg' driver (`sudo modprobe sg`), install udev/70-anchuan-sccii.rules, "
                     "and target the LUN 2 /dev/sg* node (or run with sudo)."
                 ) from exc
             raise TransportError(f"SG_IO ioctl failed on {self._device_path!r}: {exc}") from exc
