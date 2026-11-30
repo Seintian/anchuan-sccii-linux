@@ -60,14 +60,14 @@ anchuan-ctl discover [--json]
 Executes a strictly read-only diagnostic sequence against the target device to verify transport health, firmware identity, LUN index, hardware serial number, live capacitive sensor occupancy, and current authentication state.
 
 ```text
-anchuan-ctl probe <device> [--mock] [--json]
+anchuan-ctl probe <device|auto> [--mock] [--json]
 ```
 
-| Operand / Option | Type / Default | Description |
-|---|---|---|
-| `device` | positional | Target device path (`/dev/sgX`, `auto`, `\\.\E:`, or placeholder when `--mock` is set). |
-| `--mock` | flag (`false`) | Execute against `MockScsiTransport`. |
-| `--json` | flag (`false`) | Emit structured JSON output. |
+| Operand / Option | Kind / Default | Valid Values & Placeholder Semantics | Description |
+|---|---|---|---|
+| `<device\|auto>` | positional (required) | `auto` (Linux `sysfs` auto-discovery), `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, or any placeholder string when `--mock` is set | Target SCSI device node. On Linux, `auto` resolves to LUN 2's `/dev/sgX` node (falling back to `/dev/srX`). |
+| `--mock` | flag (`false`) | boolean switch | Execute against `MockScsiTransport`. |
+| `--json` | flag (`false`) | boolean switch | Emit structured JSON output. |
 
 - **Underlying SCSI Sequence:**
   1. `TEST UNIT READY` (`0x00`, 6-byte CDB)
@@ -86,13 +86,13 @@ anchuan-ctl probe <device> [--mock] [--json]
 Provides full Linux userspace control over the integrated Match-on-Chip capacitive fingerprint subsystem via the two-phase `0xF8` (`ExecuteCmd_ext`) SCSI tunnel.
 
 ```text
-anchuan-ctl finger <action> <device>
+anchuan-ctl finger <action> <device|auto>
     [--mock] [--json]
     [--poll] [--max-polls N] [--interval SECONDS]
     [--user-id HEX8] [--finger-id SLOT] [--role ROLE] [--name LABEL]
 ```
 
-#### Actions
+#### Actions (`<action>`)
 
 | Action | Sub-Opcode(s) | CDB Flag (`cdb[6]`) | Behavior & Semantics |
 |---|---|---|---|
@@ -105,19 +105,31 @@ anchuan-ctl finger <action> <device>
 | `enroll` | `0x07` (`EnrollFingerStep` × 6), `0x08` (`EnrollFingerCommit`) | `0x57` (`'W'`) | Executes the full 6-press biometric template acquisition workflow (`step = 1..6`), optionally waiting for finger placement before each press (`--poll`), then commits the template to slot `--finger-id` with `--user-id`, `--role`, and `--name`. |
 | `delete` | `0x06` (`DeleteFinger`) | `0x57` (`'W'`) | Permanently removes the enrolled fingerprint template at slot `--finger-id` for `--user-id`. |
 
-#### Options
+#### Positional Operands & Options
 
-| Option | Type / Default | Applicable Actions | Description |
-|---|---|---|---|
-| `--mock` | flag (`false`) | all | Execute against `MockScsiTransport`. |
-| `--json` | flag (`false`) | all | Emit structured JSON output. |
-| `--poll` | flag (`false`) | `detect`, `enroll` | Poll `DetectFinger` (`0x02`) prior to reading/capturing until finger contact is detected. |
-| `--max-polls` | `int` (`20`) | `detect`, `enroll` | Maximum poll iterations when `--poll` is enabled. |
-| `--interval` | `float` (`0.25`) | `detect`, `enroll` | Delay in seconds between consecutive poll iterations. |
-| `--user-id` | `str` (`"00000000"`) | `enroll`, `delete` | 4-byte hexadecimal user identifier (8 hex characters). |
-| `--finger-id` | `int` (`0`) | `enroll`, `delete` | Target fingerprint slot index (`0..9`). |
-| `--role` | `int` (`0`) | `enroll` | Privilege role byte (`0` = standard user, `1` = administrator). |
-| `--name` | `str` (`"finger"`) | `enroll` | Human-readable slot label (encoded up to 16 UTF-8 bytes). |
+| Operand / Option | Kind / Default | Applicable Actions | Valid Values & Placeholder Semantics | Description |
+|---|---|---|---|---|
+| `<action>` | positional (required) | — | `detect` \| `auth-status` \| `verify` \| `list` \| `enroll-state` \| `info` \| `enroll` \| `delete` | Biometric operation to execute. |
+| `<device\|auto>` | positional (required) | all | `auto` (Linux `sysfs` auto-discovery), `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, or placeholder with `--mock` | Target SCSI device node. On Linux, `auto` automatically selects LUN 2's `/dev/sgX` node (or `/dev/srX` fallback). |
+| `--mock` | flag (`false`) | all | boolean switch | Execute against `MockScsiTransport`. |
+| `--json` | flag (`false`) | all | boolean switch | Emit structured JSON output. |
+| `--poll` | flag (`false`) | `detect`, `enroll` | boolean switch | Poll `DetectFinger` (`0x02`) prior to reading/capturing until finger contact is detected. |
+| `--max-polls N` | `int` (`20`) | `detect`, `enroll` | positive integer `N >= 1` | Maximum poll iterations when `--poll` is enabled. |
+| `--interval SECONDS` | `float` (`0.25`) | `detect`, `enroll` | non-negative float `SECONDS >= 0.0` | Delay in seconds between consecutive poll iterations. |
+| `--user-id HEX8` | `str` (`"00000000"`) | `enroll`, `delete` | exactly 8 hexadecimal characters (4 bytes, e.g. `00000000`, `01000000`) | 4-byte user identifier passed in the `0xF8` payload. |
+| `--finger-id SLOT` | `int` (`0`) | `enroll`, `delete` | integer `0..9` (hardware maximum: 10 slots) | Target fingerprint template slot index. |
+| `--role ROLE` | `int` (`0`) | `enroll` | unsigned byte `0..255` (`0` = standard user, `1` = administrator) | Privilege role byte recorded in the slot header. |
+| `--name LABEL` | `str` (`"finger"`) | `enroll` | UTF-8 string (NUL-padded / truncated to 16 bytes) | Human-readable slot label stored on the device. |
+
+#### Representative Examples
+
+```bash
+anchuan-ctl finger list auto --json
+anchuan-ctl finger info auto
+anchuan-ctl finger detect auto --poll --max-polls 30 --interval 0.25
+anchuan-ctl finger enroll auto --finger-id 1 --role 0 --name right_index --user-id 00000000 --poll
+anchuan-ctl finger delete auto --finger-id 1 --user-id 00000000
+```
 
 ---
 
@@ -128,22 +140,23 @@ Authenticates the session via a selectable **Strategy Pattern** (`AuthStrategy`)
 > **Hardware Note (Match-on-Chip Autonomous Unlock):** On the physical Anchuan SCCII hardware, placing an enrolled finger directly on the capacitive sensor unlocks `LUN 1` (`PrivDisk`) autonomously in firmware without invoking `anchuan-ctl unlock`. This subcommand is provided for password fallback, scripted biometric unlock, or re-enabling fingerprint verification mode.
 
 ```text
-anchuan-ctl unlock <device>
+anchuan-ctl unlock <device|auto>
     [--method {checkin,password,finger}]
     [--password SECRET] [--admin]
     [--poll] [--max-polls N] [--interval SECONDS]
     [--mock]
 ```
 
-| Option | Type / Default | Description |
-|---|---|---|
-| `--method` | `checkin` \| `password` \| `finger` (`checkin`) | Selects the authentication strategy (see table below). When `--admin` is specified alongside the default `checkin`, the CLI automatically selects `password` (`VerifyAdminPassword`). |
-| `--password` | `str` (`None`) | Credential for `checkin` or `password` methods. If omitted, prompts securely via `getpass.getpass()` without terminal echo. |
-| `--admin` | flag (`false`) | Authenticate with administrator privileges (`VerifyAdminPassword`, `0xFB 0x40`). |
-| `--poll` | flag (`false`) | Poll `DetectFinger` before calling `VerifyFinger` when `--method finger` is selected. |
-| `--max-polls` | `int` (`20`) | Maximum poll iterations when `--poll` is enabled. |
-| `--interval` | `float` (`0.25`) | Delay in seconds between poll attempts. |
-| `--mock` | flag (`false`) | Execute against `MockScsiTransport`. |
+| Operand / Option | Kind / Default | Valid Values & Placeholder Semantics | Description |
+|---|---|---|---|
+| `<device\|auto>` | positional (required) | `auto` (Linux `sysfs` auto-discovery), `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, or placeholder with `--mock` | Target SCSI device node. |
+| `--method` | `str` (`checkin`) | `checkin` \| `password` \| `finger` | Selects the authentication strategy (see table below). When `--admin` is specified alongside the default `checkin`, the CLI automatically selects `password` (`VerifyAdminPassword`). |
+| `--password SECRET` | `str` (`None`) | UTF-8 string (ignored for `--method finger`) | Credential for `checkin` or `password` methods. If omitted, prompts securely via `getpass.getpass()` without terminal echo. |
+| `--admin` | flag (`false`) | boolean switch | Authenticate with administrator privileges (`VerifyAdminPassword`, `0xFB 0x40`). |
+| `--poll` | flag (`false`) | boolean switch (`--method finger` only) | Poll `DetectFinger` before calling `VerifyFinger`. |
+| `--max-polls N` | `int` (`20`) | positive integer `N >= 1` (`--method finger --poll`) | Maximum poll iterations when `--poll` is enabled. |
+| `--interval SECONDS` | `float` (`0.25`) | non-negative float `SECONDS >= 0.0` (`--method finger --poll`) | Delay in seconds between poll attempts. |
+| `--mock` | flag (`false`) | boolean switch | Execute against `MockScsiTransport`. |
 
 #### Authentication Strategies
 
@@ -160,13 +173,13 @@ anchuan-ctl unlock <device>
 Terminates the active PrivDisk session in hardware by issuing `LogoutSD` (`0xFB 0x25`), returning `LUN 1` to its locked (`0 B`) state without physically unplugging the USB device.
 
 ```text
-anchuan-ctl lock <device> [--mock]
+anchuan-ctl lock <device|auto> [--mock]
 ```
 
-| Operand / Option | Type / Default | Description |
-|---|---|---|
-| `device` | positional | Target device path (`auto`, `/dev/sgX`, `\\.\E:`). |
-| `--mock` | flag (`false`) | Execute against `MockScsiTransport`. |
+| Operand / Option | Kind / Default | Valid Values & Placeholder Semantics | Description |
+|---|---|---|---|
+| `<device\|auto>` | positional (required) | `auto` (Linux `sysfs` auto-discovery), `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, or placeholder with `--mock` | Target SCSI device node. |
+| `--mock` | flag (`false`) | boolean switch | Execute against `MockScsiTransport`. |
 
 - **Operational Recommendation:** Unmount the PrivDisk filesystem (e.g., `udisksctl unmount -b /dev/sdc1`) prior to invoking `anchuan-ctl lock auto` to guarantee clean filesystem buffer flush.
 
@@ -180,11 +193,11 @@ Parses raw USB Mass Storage Bulk-Only Transport (BOT) packet captures (`.pcapng`
 anchuan-ctl parse-capture <capture> [--all] [--json]
 ```
 
-| Operand / Option | Type / Default | Description |
-|---|---|---|
-| `capture` | positional (`Path`) | Path to a `.pcapng` or raw USB capture file. |
-| `--all` | flag (`false`) | Include standard SCSI disk commands (by default, only vendor-specific SCSI commands `>= 0xC0` are displayed). |
-| `--json` | flag (`false`) | Emit a JSON array of decoded `ScsiTransaction` objects. |
+| Operand / Option | Kind / Default | Valid Values & Placeholder Semantics | Description |
+|---|---|---|---|
+| `<capture>` | positional (required, `Path`) | path to an existing `.pcapng` or raw binary USB BOT capture file | Capture file to decode. |
+| `--all` | flag (`false`) | boolean switch | Include standard SCSI disk commands (by default, only vendor-specific SCSI commands `>= 0xC0` are displayed). |
+| `--json` | flag (`false`) | boolean switch | Emit a JSON array of decoded `ScsiTransaction` objects. |
 
 ---
 
