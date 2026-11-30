@@ -230,16 +230,38 @@ def tdes_ede_ecb_decrypt(data: bytes, key_24: bytes) -> bytes:
     return bytes(out)
 
 
+def _swap_u32_words(data: bytes) -> bytes:
+    """Byte-swap every 4-byte word to match DiskImage.dll's little-endian uint32_t DES word casts."""
+    out = bytearray(len(data))
+    for off in range(0, len(data), 4):
+        out[off : off + 4] = data[off : off + 4][::-1]
+    return bytes(out)
+
+
+def diskimage_tdes_ede_ecb_encrypt(data: bytes, key_24: bytes) -> bytes:
+    """3-key 3DES-EDE-ECB matching `DiskImage.dll::des_crypt` (RVA `0x1940`, mode=2, encrypt=1).
+
+    `DiskImage.dll` casts 8-byte keys and 8-byte data blocks directly to little-endian
+    x86 `uint32_t[2]` before indexing bits MSB-first (`0x80000000 >> (bit - 1)`),
+    which is equivalent to byte-swapping each 32-bit word before and after standard
+    FIPS 46-3 3DES-EDE-ECB.
+    """
+    swapped_data = _swap_u32_words(data)
+    swapped_key = _swap_u32_words(key_24)
+    return _swap_u32_words(tdes_ede_ecb_encrypt(swapped_data, swapped_key))
+
+
 def build_checkin_proof(password: bytes, seed: bytes, *, max_len: int = 0x80) -> bytes:
     """Build the 512-byte `CheckInSD` (`0xFB 0x22`) credential proof block.
 
-    Matches `UserTool.exe` (`0x00406fb0..0x00407076`):
+    Matches `UserTool.exe` (`0x0040b4a5..0x0040b546`) and `DiskImage.dll::des_crypt`:
     - Derives 32-byte `trans_key = calc_trans_key(password, seed[:512])`
-    - Encrypts `trans_key[0:32]` (4 × 8B blocks) using 3DES-EDE-ECB with `key_24 = trans_key[8:32]`
+    - Encrypts `trans_key[0:32]` (4 × 8B blocks) using `DiskImage.dll` LE-word 3DES-EDE-ECB
+      with `key_24 = trans_key[8:32]`
     - Returns `encrypted_32 + seed[32:512]` (512 bytes)
     """
     if len(seed) < SECTOR_SIZE:
         raise ProtocolError(f"CheckInSD seed must be at least {SECTOR_SIZE} bytes, got {len(seed)}")
     trans_key = calc_trans_key(password, seed[:SECTOR_SIZE], max_len=max_len)
-    encrypted_32 = tdes_ede_ecb_encrypt(trans_key, trans_key[8:32])
+    encrypted_32 = diskimage_tdes_ede_ecb_encrypt(trans_key, trans_key[8:32])
     return encrypted_32 + seed[32:SECTOR_SIZE]

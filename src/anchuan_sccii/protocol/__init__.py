@@ -131,6 +131,7 @@ from anchuan_sccii.protocol.crypto import (
     build_checkin_proof,
     des_decrypt_block,
     des_encrypt_block,
+    diskimage_tdes_ede_ecb_encrypt,
     tdes_ede_ecb_decrypt,
     tdes_ede_ecb_encrypt,
 )
@@ -240,6 +241,7 @@ __all__ = [
     "delete_finger",
     "des_decrypt_block",
     "des_encrypt_block",
+    "diskimage_tdes_ede_ecb_encrypt",
     "detect_finger",
     "enroll_finger_commit",
     "enroll_finger_step",

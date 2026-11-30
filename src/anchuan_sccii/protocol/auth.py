@@ -66,6 +66,7 @@ class CheckInSdAuthStrategy:
 
     password: bytes
     max_len: int = 0x80
+    flag: int = 0
 
     @property
     def name(self) -> str:
@@ -80,7 +81,7 @@ class CheckInSdAuthStrategy:
             execute_scsi_command(transport, build_set_verify_method(VERIFY_MODE_PASSWORD, extended=False))
             seed_resp = execute_scsi_command(transport, build_get_data_key(sectors=1))
             proof = build_checkin_proof(self.password, seed_resp.data, max_len=self.max_len)
-            execute_scsi_command(transport, build_check_in_sd(proof, flag=1))
+            execute_scsi_command(transport, build_check_in_sd(proof, flag=self.flag))
         except ScsiCommandError as exc:
             raise AuthenticationError(f"Device rejected CheckInSD credentials: {exc}") from exc
 

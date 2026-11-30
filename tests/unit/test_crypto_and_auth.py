@@ -16,6 +16,7 @@ from anchuan_sccii.protocol.crypto import (
     build_checkin_proof,
     des_decrypt_block,
     des_encrypt_block,
+    diskimage_tdes_ede_ecb_encrypt,
     tdes_ede_ecb_decrypt,
     tdes_ede_ecb_encrypt,
 )
@@ -71,7 +72,7 @@ def test_build_checkin_proof_layout() -> None:
     assert len(proof) == 512
 
     tk = calc_trans_key(b"456789", seed)
-    expected_head = tdes_ede_ecb_encrypt(tk, tk[8:32])
+    expected_head = diskimage_tdes_ede_ecb_encrypt(tk, tk[8:32])
     assert proof[:32] == expected_head
     assert proof[32:] == seed[32:]
 
