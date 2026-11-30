@@ -12,7 +12,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from anchuan_sccii import __version__
-from anchuan_sccii.discovery import discover_linux_devices, resolve_control_device
+from anchuan_sccii.discovery import (
+    ANCHUAN_VID,
+    discover_devices,
+    discover_linux_devices,
+    resolve_control_device,
+)
 from anchuan_sccii.exceptions import AnchuanError, ProtocolError, ScsiCommandError
 from anchuan_sccii.protocol.auth import (
     AuthStrategy,
@@ -35,7 +40,7 @@ from anchuan_sccii.protocol.biometric import (
 from anchuan_sccii.protocol.cdb import build_logout_sd
 from anchuan_sccii.protocol.pcap_parser import parse_usbpcap_file
 from anchuan_sccii.session import DisconnectedDevice
-from anchuan_sccii.transport import MockScsiTransport, ScsiTransport, create_platform_transport
+from anchuan_sccii.transport import DEFAULT_TIMEOUT_MS, MockScsiTransport, ScsiTransport, create_platform_transport
 
 PROTOCOL_SPEC_SUMMARY = {
     "device": "Anchuan SCCII USB Fingerprint Key / PrivDisk (AisinoChip UDisk Ver0.3.9.5_8064_ofilm)",
@@ -78,11 +83,36 @@ PROTOCOL_SPEC_SUMMARY = {
 }
 
 
-def _open_transport(device: str, *, mock: bool) -> ScsiTransport:
+def _parse_usb_hex_id(value: str, *, flag_name: str) -> str:
+    cleaned = value.strip().lower().removeprefix("0x")
+    try:
+        parsed = int(cleaned, 16)
+    except ValueError as exc:
+        raise ProtocolError(f"Invalid {flag_name} hex value {value!r}: expected 1..4 hex digits.") from exc
+    if not (0 <= parsed <= 0xFFFF):
+        raise ProtocolError(f"{flag_name} out of range (0x0000..0xFFFF): {value!r}.")
+    return f"{parsed:04x}"
+
+
+def _parse_timeout_ms(timeout_s: float) -> int:
+    if timeout_s <= 0:
+        raise ProtocolError(f"--timeout must be > 0 seconds, got {timeout_s}.")
+    return max(1, int(round(timeout_s * 1000)))
+
+
+def _open_transport(
+    device: str,
+    *,
+    mock: bool,
+    vid: str = ANCHUAN_VID,
+    pid: str | None = None,
+    timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    transport_mode: str = "auto",
+) -> ScsiTransport:
     if mock:
-        return MockScsiTransport(device_path=device)
-    resolved = resolve_control_device(device)
-    return create_platform_transport(resolved)
+        return MockScsiTransport(device_path=device, default_timeout_ms=timeout_ms)
+    resolved = resolve_control_device(device, vid=vid, pid=pid, transport_mode=transport_mode)
+    return create_platform_transport(resolved, timeout_ms=timeout_ms, transport_mode=transport_mode)
 
 
 def _parse_user_id(raw_hex: str) -> bytes:
@@ -103,17 +133,36 @@ def _validate_poll_args(args: argparse.Namespace) -> None:
         raise ProtocolError(f"--interval must be >= 0, got {args.interval}.")
 
 
+def _open_transport_from_args(args: argparse.Namespace) -> ScsiTransport:
+    vid = _parse_usb_hex_id(args.vid, flag_name="--vid")
+    pid = _parse_usb_hex_id(args.pid, flag_name="--pid") if args.pid is not None else None
+    timeout_ms = _parse_timeout_ms(args.timeout)
+    if vid == ANCHUAN_VID and pid is None and timeout_ms == DEFAULT_TIMEOUT_MS and args.transport == "auto":
+        return _open_transport(args.device, mock=args.mock)
+    return _open_transport(
+        args.device,
+        mock=args.mock,
+        vid=vid,
+        pid=pid,
+        timeout_ms=timeout_ms,
+        transport_mode=args.transport,
+    )
+
+
 def _cmd_discover(args: argparse.Namespace) -> int:
-    devices = discover_linux_devices()
+    vid = _parse_usb_hex_id(args.vid, flag_name="--vid")
+    pid = _parse_usb_hex_id(args.pid, flag_name="--pid") if args.pid is not None else None
+    if args.transport == "auto" and vid == ANCHUAN_VID and pid is None and platform.system() == "Linux":
+        devices = discover_linux_devices()
+    else:
+        devices = discover_devices(vid=vid, pid=pid, transport_mode=args.transport)
     if args.json:
         print(json.dumps([d.to_dict() for d in devices], indent=2))
         return 0 if devices else 1
 
     if not devices:
-        if platform.system() != "Linux":
-            print(f"Linux sysfs discovery is only supported on Linux (current OS: {platform.system()}).")
-        else:
-            print("No Anchuan SCCII USB Key (VID 0xABCD, PID 0x1000) found in Linux sysfs.")
+        pid_desc = f"PID 0x{pid.upper()}" if pid is not None else "any PID"
+        print(f"No Anchuan SCCII USB Key (VID 0x{vid.upper()}, {pid_desc}) found via {args.transport} discovery.")
         return 1
 
     for idx, dev in enumerate(devices, start=1):
@@ -138,7 +187,7 @@ def _cmd_discover(args: argparse.Namespace) -> int:
 
 
 def _cmd_probe(args: argparse.Namespace) -> int:
-    transport = _open_transport(args.device, mock=args.mock)
+    transport = _open_transport_from_args(args)
     connected = DisconnectedDevice().connect(transport)
     try:
         fw = connected.get_firmware_version()
@@ -197,7 +246,7 @@ def _cmd_finger(args: argparse.Namespace) -> int:
     _validate_poll_args(args)
     uid = _parse_user_id(args.user_id) if args.action in ("delete", "enroll") else b""
 
-    transport = _open_transport(args.device, mock=args.mock)
+    transport = _open_transport_from_args(args)
     connected = DisconnectedDevice().connect(transport)
     try:
         if args.action == "auth-status":
@@ -414,7 +463,7 @@ def _cmd_unlock(args: argparse.Namespace) -> int:
         else:
             strategy = CheckInSdAuthStrategy(password=pw_bytes)
 
-    transport = _open_transport(args.device, mock=args.mock)
+    transport = _open_transport_from_args(args)
     connected = DisconnectedDevice().connect(transport)
     try:
         auth = connected.authenticate(strategy)
@@ -452,7 +501,7 @@ def _cmd_unlock(args: argparse.Namespace) -> int:
 
 
 def _cmd_lock(args: argparse.Namespace) -> int:
-    transport = _open_transport(args.device, mock=args.mock)
+    transport = _open_transport_from_args(args)
     connected = DisconnectedDevice().connect(transport)
     try:
         cmd = build_logout_sd()
@@ -531,6 +580,34 @@ def _cmd_spec(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_discovery_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--vid",
+        default=ANCHUAN_VID,
+        help="USB Vendor ID in hex for auto-discovery (default: abcd).",
+    )
+    parser.add_argument(
+        "--pid",
+        default=None,
+        help="Optional USB Product ID in hex for auto-discovery (default: match any PID under --vid).",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=["auto", "native", "usb"],
+        default="auto",
+        help="Transport backend: auto (native with PyUSB fallback), native (SG_IO/SPTD), or usb (PyUSB BOT).",
+    )
+
+
+def _add_timeout_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_MS / 1000.0,
+        help="SCSI command timeout in seconds (> 0, default: 45.0).",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="anchuan-ctl",
@@ -539,12 +616,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    discover_p = subparsers.add_parser("discover", help="Discover attached Anchuan SCCII USB Keys via Linux sysfs.")
+    discover_p = subparsers.add_parser("discover", help="Discover attached Anchuan / AisinoChip USB Keys.")
+    _add_discovery_options(discover_p)
     discover_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     discover_p.set_defaults(func=_cmd_discover)
 
     probe_p = subparsers.add_parser("probe", help="Read-only INQUIRY + firmware/SN/finger/auth probe.")
-    probe_p.add_argument("device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:)")
+    probe_p.add_argument(
+        "device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:, PyUSB: usb://abcd:1000:2)"
+    )
+    _add_discovery_options(probe_p)
+    _add_timeout_option(probe_p)
     probe_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport for offline testing.")
     probe_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     probe_p.set_defaults(func=_cmd_probe)
@@ -555,7 +637,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["detect", "auth-status", "verify", "list", "enroll-state", "delete", "enroll", "info"],
         help="Biometric action to run.",
     )
-    finger_p.add_argument("device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:)")
+    finger_p.add_argument(
+        "device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:, PyUSB: usb://abcd:1000:2)"
+    )
+    _add_discovery_options(finger_p)
+    _add_timeout_option(finger_p)
     finger_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
     finger_p.add_argument("--poll", action="store_true", help="Poll until finger is detected or max-polls reached.")
     finger_p.add_argument("--max-polls", type=int, default=20, help="Maximum poll attempts when --poll is set.")
@@ -570,7 +656,11 @@ def build_parser() -> argparse.ArgumentParser:
     finger_p.set_defaults(func=_cmd_finger)
 
     unlock_p = subparsers.add_parser("unlock", help="Authenticate and unlock PrivDisk (LUN 1).")
-    unlock_p.add_argument("device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:)")
+    unlock_p.add_argument(
+        "device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:, PyUSB: usb://abcd:1000:2)"
+    )
+    _add_discovery_options(unlock_p)
+    _add_timeout_option(unlock_p)
     unlock_p.add_argument(
         "--method",
         choices=["checkin", "password", "finger"],
@@ -587,7 +677,11 @@ def build_parser() -> argparse.ArgumentParser:
     unlock_p.set_defaults(func=_cmd_unlock)
 
     lock_p = subparsers.add_parser("lock", help="Lock PrivDisk via LogoutSD (0xFB 0x25).")
-    lock_p.add_argument("device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:)")
+    lock_p.add_argument(
+        "device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:, PyUSB: usb://abcd:1000:2)"
+    )
+    _add_discovery_options(lock_p)
+    _add_timeout_option(lock_p)
     lock_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
     lock_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     lock_p.set_defaults(func=_cmd_lock)

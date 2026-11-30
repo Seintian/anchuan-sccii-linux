@@ -22,6 +22,7 @@ from anchuan_sccii.exceptions import (
     DeviceDisconnectedError,
     InvalidDeviceStateError,
     ProtocolError,
+    ScsiCommandError,
     SessionExpiredError,
     TransportError,
 )
@@ -29,6 +30,7 @@ from anchuan_sccii.protocol.auth import AuthStrategy, DirectPasswordAuthStrategy
 from anchuan_sccii.protocol.cdb import (
     FirmwareInfo,
     InquiryResponse,
+    ScsiCommand,
     SecureDiskState,
     build_enable_hidden_disk,
     build_get_disk_info_table,
@@ -46,7 +48,9 @@ from anchuan_sccii.protocol.cdb import (
     parse_sd_state,
 )
 from anchuan_sccii.protocol.cos import CosApdu, CosResponse, execute_vendor_cmd, send_cos_cmd
-from anchuan_sccii.transport.base import ScsiTransport
+from anchuan_sccii.transport.base import ScsiResponse, ScsiTransport
+
+DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000
 
 
 class _SessionToken:
@@ -68,6 +72,30 @@ class _SessionToken:
 
 
 _run_cmd = execute_scsi_command
+
+
+def _run_handshake_cmd(transport: ScsiTransport, cmd: ScsiCommand, *, timeout_ms: int) -> ScsiResponse:
+    try:
+        resp = transport.execute(
+            cmd.cdb,
+            direction=cmd.direction,
+            data_out=cmd.data_out,
+            data_in_len=cmd.data_in_len,
+            timeout_ms=timeout_ms,
+        )
+    except TransportError as exc:
+        raise DeviceDisconnectedError(f"Device transport lost during {cmd.name}: {exc}") from exc
+    if not resp.ok:
+        raise ScsiCommandError(
+            f"{cmd.name} failed (status=0x{resp.status:02x}, sense=0x{resp.sense_code:06x})",
+            cdb=cmd.cdb,
+            status=resp.status,
+            sense=resp.sense,
+            sense_key=resp.sense_key,
+            asc=resp.asc,
+            ascq=resp.ascq,
+        )
+    return resp
 
 
 def _run_cos(transport: ScsiTransport, cmd: bytes | CosApdu, *, resp_len: int = 256) -> CosResponse:
@@ -95,12 +123,13 @@ class DisconnectedDevice:
         transport: ScsiTransport,
         *,
         expected_vendor: str | None = None,
+        handshake_timeout_ms: int = DEFAULT_HANDSHAKE_TIMEOUT_MS,
     ) -> ConnectedDevice:
-        """Open transport, run TestReady + INQUIRY handshake, and return ConnectedDevice."""
+        """Open transport, run fast TestReady + INQUIRY handshake, and return ConnectedDevice."""
         transport.open()
         try:
-            _run_cmd(transport, build_test_ready())
-            inq_resp = _run_cmd(transport, build_inquiry())
+            _run_handshake_cmd(transport, build_test_ready(), timeout_ms=handshake_timeout_ms)
+            inq_resp = _run_handshake_cmd(transport, build_inquiry(), timeout_ms=handshake_timeout_ms)
             inquiry = parse_inquiry(inq_resp.data)
             if expected_vendor is not None and expected_vendor.lower() not in inquiry.vendor.lower():
                 raise ProtocolError(
