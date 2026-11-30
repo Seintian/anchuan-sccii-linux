@@ -17,7 +17,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from anchuan_sccii.exceptions import (
-    AuthenticationError,
     DeviceDisconnectedError,
     InvalidDeviceStateError,
     ProtocolError,
@@ -25,6 +24,7 @@ from anchuan_sccii.exceptions import (
     SessionExpiredError,
     TransportError,
 )
+from anchuan_sccii.protocol.auth import AuthStrategy, DirectPasswordAuthStrategy
 from anchuan_sccii.protocol.cdb import (
     FirmwareInfo,
     InquiryResponse,
@@ -37,10 +37,8 @@ from anchuan_sccii.protocol.cdb import (
     build_get_sd_state,
     build_inquiry,
     build_logout_sd,
-    build_set_verify_method,
     build_test_ready,
     build_unlock_disk,
-    build_verify_password,
     parse_firmware_ver,
     parse_inquiry,
     parse_sd_state,
@@ -172,25 +170,25 @@ class ConnectedDevice:
 
     def authenticate(
         self,
-        password: bytes,
+        credential: bytes | AuthStrategy,
         *,
         admin: bool = False,
         verify_method: int | None = None,
     ) -> AuthenticatedDevice:
-        """Verify credentials via SetVerifyMethod_ex (optional) + VerifyPassword (0xFB 0x21/0x40)."""
+        """Authenticate using an `AuthStrategy` or raw password bytes (legacy direct verify)."""
         self._token.ensure_active("ConnectedDevice")
-        try:
-            if verify_method is not None:
-                _run_cmd(self.transport, build_set_verify_method(verify_method, extended=True))
-            _run_cmd(self.transport, build_verify_password(password, admin=admin))
-        except ScsiCommandError as exc:
-            raise AuthenticationError(f"Device rejected credentials: {exc}") from exc
+        strategy: AuthStrategy = (
+            credential
+            if isinstance(credential, AuthStrategy)
+            else DirectPasswordAuthStrategy(password=bytes(credential), is_admin=admin, verify_method=verify_method)
+        )
+        strategy.authenticate(self.transport)
 
         next_token = self._token.consume("ConnectedDevice")
         return AuthenticatedDevice(
             transport=self.transport,
             inquiry=self.inquiry,
-            is_admin=admin,
+            is_admin=strategy.is_admin,
             _token=next_token,
         )
 

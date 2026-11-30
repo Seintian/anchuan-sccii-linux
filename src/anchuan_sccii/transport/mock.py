@@ -46,6 +46,7 @@ class MockScsiTransport:
         expected_password: bytes = b"secret123",
         lun: int = 1,
         ready: bool = True,
+        verify_checkin_proof: bool = False,
     ) -> None:
         self._device_path = device_path
         self._vendor = vendor
@@ -70,6 +71,9 @@ class MockScsiTransport:
         self.matched_user_id: bytes = b"\x01\x00\x00\x00"
         self.module_config: bytes = bytes(range(64))
         self.data_key_seed: bytes = bytes([i & 0xFF for i in range(512)])
+        self.verify_checkin_proof = verify_checkin_proof
+        self.finger_present = True
+        self.finger_matches = True
         self.history: list[RecordedCommand] = []
 
     @property
@@ -186,6 +190,13 @@ class MockScsiTransport:
         if subcmd == 0x22:  # CheckInSD (512 B OUT)
             if direction != DataDirection.OUT or len(data_out) == 0 or len(data_out) % 512 != 0:
                 return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x26, 0x00))
+            if self.verify_checkin_proof:
+                from anchuan_sccii.protocol.crypto import build_checkin_proof
+
+                expected = build_checkin_proof(self._expected_password, self.data_key_seed)
+                if data_out[:512] != expected:
+                    self.authenticated = False
+                    return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x21, 0x00))
             self.authenticated = True
             return ScsiResponse(status=SCSI_STATUS_GOOD)
 
@@ -235,11 +246,14 @@ class MockScsiTransport:
             cmd = self._pending_exec_cmd
             self._pending_exec_cmd = b""
             op = cmd[0] if cmd else -1
-            if op == 0x02:  # DetectFinger -> [0x00, finger_present=1]
-                body = b"\x00\x01"
+            if op == 0x02:  # DetectFinger -> [0x00, finger_present]
+                body = bytes([0x00, 0x01 if self.finger_present else 0x00])
                 resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
-            elif op == 0x03:  # VerifyFinger -> [0x00, user_id:4B]
-                body = b"\x00" + self.matched_user_id[:4].ljust(4, b"\x00")
+            elif op == 0x03:  # VerifyFinger -> [status, user_id:4B]
+                if self.finger_matches:
+                    body = b"\x00" + self.matched_user_id[:4].ljust(4, b"\x00")
+                else:
+                    body = b"\x01\x00\x00\x00\x00"
                 resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
             elif op == 0x04:  # ListFingers -> [0x00, 18-byte records...]
                 rec_bytes = b"".join(
