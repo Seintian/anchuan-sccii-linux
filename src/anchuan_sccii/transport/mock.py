@@ -251,6 +251,7 @@ class MockScsiTransport:
                 resp = (len(body).to_bytes(2, "big") + body).ljust(data_in_len, b"\x00")[:data_in_len]
             elif op == 0x03:  # VerifyFinger -> [status, user_id:4B]
                 if self.finger_matches:
+                    self.authenticated = True
                     body = b"\x00" + self.matched_user_id[:4].ljust(4, b"\x00")
                 else:
                     body = b"\x01\x00\x00\x00\x00"

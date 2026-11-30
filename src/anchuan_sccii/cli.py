@@ -243,10 +243,10 @@ def _cmd_finger(args: argparse.Namespace) -> int:
                             "module_info": info_text,
                             "module_info_hex": info_resp.payload.hex(),
                             "config_status": f"0x{cfg.status:02x}",
-                            "field1_hex": cfg.field1.hex(),
-                            "field2_hex": cfg.field2.hex(),
-                            "field3_hex": cfg.field3.hex(),
-                            "field4_hex": cfg.field4.hex(),
+                            "field1_hex": cfg.field1_16b.hex(),
+                            "field2_hex": cfg.field2_8b.hex(),
+                            "field3_hex": cfg.field3_8b.hex(),
+                            "field4_hex": cfg.field4_32b.hex(),
                         },
                         indent=2,
                     )
@@ -254,8 +254,8 @@ def _cmd_finger(args: argparse.Namespace) -> int:
             else:
                 print(f"ModuleInfo : {info_text or info_resp.payload.hex()} (status=0x{info_resp.status:02x})")
                 print(
-                    f"ModuleCfg  : f1={cfg.field1.hex()} f2={cfg.field2.hex()} "
-                    f"f3={cfg.field3.hex()} (status=0x{cfg.status:02x})"
+                    f"ModuleCfg  : f1={cfg.field1_16b.hex()} f2={cfg.field2_8b.hex()} "
+                    f"f3={cfg.field3_8b.hex()} (status=0x{cfg.status:02x})"
                 )
             return 0
 
