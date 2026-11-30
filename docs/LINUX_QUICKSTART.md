@@ -10,19 +10,28 @@ cd anchuan-sccii-linux
 uv sync --all-extras
 ```
 
-## 2. Install Non-Root `udev` Permissions
+## 2. Enable the `sg` Kernel Module & Non-Root `udev` Permissions
+
+Many modern Linux distributions (including Arch / CachyOS) do not load the SCSI Generic (`sg`) kernel module by default. Without `/dev/sg*`, the Linux block layer rejects unprivileged vendor SCSI opcodes (`0xF7`/`0xF8`/`0xFB`/`0xFC`) on `/dev/sr*` and `/dev/sd*` with `EPERM`.
 
 ```bash
+# Load sg immediately and persist across reboots
+sudo modprobe sg
+echo sg | sudo tee /etc/modules-load.d/sg.conf
+
+# Install non-root udev permissions
 sudo cp udev/99-anchuan-sccii.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
-*(Unplug and re-plug the USB stick so `/dev/sg*` picks up `0660` permissions for your user/group.)*
+*(Unplug and re-plug the USB stick if `/dev/sg*` does not immediately pick up `0660` / `uaccess` permissions.)*
 
-## 3. Identify the CD-ROM LUN (`/dev/sgX`)
+## 3. Auto-Discover the Device & CD-ROM Control LUN
 
 ```bash
+uv run anchuan-ctl discover
+# Or inspect raw USB / SCSI topology:
 lsusb -v -d abcd:1000
 lsscsi -g
 ```
@@ -30,26 +39,32 @@ lsscsi -g
 Look for the 3 LUNs of `USB Flash Drive` (`Rev 1.00`):
 - **LUN 0** (`disk`): Public flash partition
 - **LUN 1** (`disk`): PrivDisk (`CHRIS-PRIV`, gated by fingerprint/password)
-- **LUN 2** (`cd/dvd`): Virtual CD-ROM (`UserTool`) — **use its `/dev/sgX` path below!**
+- **LUN 2** (`cd/dvd`): Virtual CD-ROM (`UserTool`) — **automatically selected when passing `auto`!**
 
-## 4. Run Live Read-Only Probe & Fingerprint Sensor Test
+## 4. Run Live Read-Only Probe, Fingerprint Test, & Unlock
 
 ```bash
-# Replace /dev/sg2 with your LUN 2 cd/dvd sg node from `lsscsi -g`
-uv run anchuan-ctl probe /dev/sg2
-uv run anchuan-ctl probe /dev/sg2 --json
+# Use 'auto' (or explicit /dev/sg2 from `anchuan-ctl discover`)
+uv run anchuan-ctl probe auto
+uv run anchuan-ctl probe auto --json
 ```
 
-Expected output (verified against real hardware on Windows 11):
+Expected output (verified against real hardware):
 - `Firmware : AisinoChip UDisk Ver0.3.9.5_8064_ofilm`
 - `LUN      : 2`
 - `Finger   : NONE` (or `PRESENT` while touching sensor)
 - `VrfAuth  : VERIFIED` / `LOCKED`
 
-Test live fingerprint sensor detection:
+Test live fingerprint sensor detection, module info, or unlock:
 ```bash
-uv run anchuan-ctl finger detect /dev/sg2 --poll --max-polls 30 --interval 0.25
-uv run anchuan-ctl finger auth-status /dev/sg2
+uv run anchuan-ctl finger detect auto --poll --max-polls 30 --interval 0.25
+uv run anchuan-ctl finger auth-status auto
+uv run anchuan-ctl finger info auto
+uv run anchuan-ctl finger list auto
+
+# Unlock via CheckInSD (3DES CalcTransKey challenge-response), direct password, or fingerprint:
+uv run anchuan-ctl unlock auto --method checkin
+uv run anchuan-ctl unlock auto --method finger --poll
 ```
 
 ## 5. Mounting `CHRIS-PRIV` (LUN 1) After Touching Your Finger
