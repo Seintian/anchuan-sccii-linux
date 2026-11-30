@@ -1,0 +1,134 @@
+"""Unit tests for Linux sysfs discovery and LinuxSgIoTransport EROFS/EPERM handling."""
+
+from __future__ import annotations
+
+import errno
+import os
+from pathlib import Path
+
+import pytest
+
+from anchuan_sccii.discovery import discover_linux_devices, resolve_control_device
+from anchuan_sccii.exceptions import TransportError
+from anchuan_sccii.transport.base import DataDirection
+from anchuan_sccii.transport.linux_sgio import LinuxSgIoTransport
+
+
+def _build_fake_sysfs(tmp_path: Path, *, with_sg: bool) -> Path:
+    sysfs = tmp_path / "sys"
+    usb_dev = sysfs / "devices" / "pci0" / "usb1" / "1-4"
+    usb_dev.mkdir(parents=True)
+    (usb_dev / "idVendor").write_text("abcd\n", encoding="utf-8")
+    (usb_dev / "idProduct").write_text("1000\n", encoding="utf-8")
+
+    if with_sg:
+        (sysfs / "module" / "sg").mkdir(parents=True)
+
+    scsi_class = sysfs / "class" / "scsi_device"
+    scsi_class.mkdir(parents=True)
+
+    luns = [
+        ("1:0:0:0", "0", "sdb", "sg0"),
+        ("1:0:0:1", "0", "sdc", "sg1"),
+        ("1:0:0:2", "5", "sr0", "sg2"),
+    ]
+    for scsi_id, scsi_type, blk, sg in luns:
+        target = usb_dev / "1-4:1.0" / "host1" / "target1:0:0" / scsi_id
+        (target / "block" / blk).mkdir(parents=True)
+        if with_sg:
+            (target / "scsi_generic" / sg).mkdir(parents=True)
+        (target / "vendor").write_text("USB     \n", encoding="utf-8")
+        (target / "model").write_text("Flash Drive     \n", encoding="utf-8")
+        (target / "type").write_text(f"{scsi_type}\n", encoding="utf-8")
+
+        entry = scsi_class / scsi_id
+        entry.mkdir()
+        os.symlink(target, entry / "device")
+
+    # Add an unrelated device that must be ignored
+    other = sysfs / "devices" / "pci0" / "usb1" / "1-5"
+    other.mkdir(parents=True)
+    (other / "idVendor").write_text("1234\n", encoding="utf-8")
+    (other / "idProduct").write_text("5678\n", encoding="utf-8")
+    other_lun = other / "host0" / "0:0:0:0"
+    (other_lun / "block" / "sda").mkdir(parents=True)
+    other_entry = scsi_class / "0:0:0:0"
+    other_entry.mkdir()
+    os.symlink(other_lun, other_entry / "device")
+
+    return sysfs
+
+
+def test_discover_linux_devices_with_sg(tmp_path: Path) -> None:
+    sysfs = _build_fake_sysfs(tmp_path, with_sg=True)
+    devices = discover_linux_devices(sysfs_root=sysfs)
+    assert len(devices) == 1
+    dev = devices[0]
+    assert dev.usb_bus_id == "1-4"
+    assert dev.scsi_host == "host1"
+    assert dev.sg_module_loaded is True
+    assert dev.needs_sg_module is False
+    assert dev.control_device == "/dev/sg2"
+    assert len(dev.luns) == 3
+    assert [lun.role for lun in dev.luns] == ["public-disk", "privdisk", "cdrom-control"]
+    assert dev.to_dict()["control_device"] == "/dev/sg2"
+    assert resolve_control_device("auto", sysfs_root=sysfs) == "/dev/sg2"
+    assert resolve_control_device("/dev/sg9", sysfs_root=sysfs) == "/dev/sg9"
+
+
+def test_discover_linux_devices_without_sg(tmp_path: Path) -> None:
+    sysfs = _build_fake_sysfs(tmp_path, with_sg=False)
+    devices = discover_linux_devices(sysfs_root=sysfs)
+    assert len(devices) == 1
+    dev = devices[0]
+    assert dev.sg_module_loaded is False
+    assert dev.needs_sg_module is True
+    assert dev.control_device == "/dev/sr0"
+    assert resolve_control_device("auto", sysfs_root=sysfs) == "/dev/sr0"
+
+
+def test_discover_empty_sysfs_and_auto_error(tmp_path: Path) -> None:
+    assert discover_linux_devices(sysfs_root=tmp_path) == []
+    with pytest.raises(TransportError, match="No Anchuan SCCII USB Key"):
+        resolve_control_device("auto", sysfs_root=tmp_path)
+
+
+def test_linux_sgio_open_erofs_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, int]] = []
+
+    def fake_open(path: str, flags: int) -> int:
+        calls.append((path, flags))
+        if flags & os.O_RDWR:
+            raise OSError(errno.EROFS, "Read-only file system")
+        return 42
+
+    closed: list[int] = []
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "close", lambda fd: closed.append(fd))
+
+    transport = LinuxSgIoTransport("/dev/sr0")
+    transport.open()
+    assert transport.is_open is True
+    assert len(calls) == 2
+    assert calls[1][1] & os.O_RDONLY == os.O_RDONLY
+    transport.close()
+    assert closed == [42]
+    assert transport.is_open is False
+
+
+def test_linux_sgio_eperm_actionable_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+
+    monkeypatch.setattr(os, "open", lambda _p, _f: 99)
+    monkeypatch.setattr(os, "close", lambda _fd: None)
+
+    def fake_ioctl(_fd: int, _req: int, _hdr: object) -> None:
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(fcntl, "ioctl", fake_ioctl)
+
+    transport = LinuxSgIoTransport("/dev/sr0")
+    transport.open()
+    with pytest.raises(TransportError, match="modprobe sg"):
+        transport.execute(bytes([0xFC] + [0] * 11), direction=DataDirection.IN, data_in_len=512)
+    transport.close()
