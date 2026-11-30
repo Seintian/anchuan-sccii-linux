@@ -12,11 +12,22 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from anchuan_sccii import __version__
+from anchuan_sccii.discovery import discover_linux_devices, resolve_control_device
 from anchuan_sccii.exceptions import AnchuanError
+from anchuan_sccii.protocol.auth import (
+    AuthStrategy,
+    BiometricAuthStrategy,
+    CheckInSdAuthStrategy,
+    DirectPasswordAuthStrategy,
+)
 from anchuan_sccii.protocol.biometric import (
     delete_finger,
     detect_finger,
+    enroll_finger_commit,
+    enroll_finger_step,
     get_enroll_state,
+    get_module_config,
+    get_module_info,
     list_fingers,
     verify_auth_status,
     verify_finger,
@@ -68,7 +79,39 @@ PROTOCOL_SPEC_SUMMARY = {
 def _open_transport(device: str, *, mock: bool) -> ScsiTransport:
     if mock:
         return MockScsiTransport(device_path=device)
-    return create_platform_transport(device)
+    resolved = resolve_control_device(device)
+    return create_platform_transport(resolved)
+
+
+def _cmd_discover(args: argparse.Namespace) -> int:
+    devices = discover_linux_devices()
+    if args.json:
+        print(json.dumps([d.to_dict() for d in devices], indent=2))
+        return 0 if devices else 1
+
+    if not devices:
+        print("No Anchuan SCCII USB Key (VID 0xABCD, PID 0x1000) found in Linux sysfs.")
+        return 1
+
+    for idx, dev in enumerate(devices, start=1):
+        print(f"Device #{idx}: USB {dev.usb_bus_id} (VID 0x{dev.vid.upper()}, PID 0x{dev.pid.upper()})")
+        print(f"  SCSI Host      : {dev.scsi_host} (rescan: {dev.rescan_path})")
+        print(f"  SG Driver      : {'LOADED' if dev.sg_module_loaded else 'NOT LOADED'}")
+        print(f"  Control Device : {dev.control_device or 'N/A'}")
+        for lun in dev.luns:
+            print(
+                f"    LUN {lun.lun} [{lun.role:13s}] scsi={lun.scsi_id} "
+                f"block={lun.block_device or '-':10s} sg={lun.sg_device or '-'}"
+            )
+        if dev.needs_sg_module:
+            print(
+                "  Action Needed  : Load the 'sg' kernel module and install udev rules for non-root access:\n"
+                "                   sudo modprobe sg\n"
+                "                   echo sg | sudo tee /etc/modules-load.d/sg.conf\n"
+                "                   sudo cp udev/99-anchuan-sccii.rules /etc/udev/rules.d/ && "
+                "sudo udevadm control --reload-rules && sudo udevadm trigger"
+            )
+    return 0
 
 
 def _cmd_probe(args: argparse.Namespace) -> int:
@@ -189,6 +232,77 @@ def _cmd_finger(args: argparse.Namespace) -> int:
                 print(f"DeleteFinger(slot={args.finger_id}): {'OK' if resp.ok else 'FAILED'} (0x{resp.status:02x})")
             return 0 if resp.ok else 1
 
+        if args.action == "info":
+            info_resp = get_module_info(transport)
+            cfg = get_module_config(transport)
+            info_text = info_resp.payload.rstrip(b"\x00").decode("ascii", errors="replace")
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "module_info": info_text,
+                            "module_info_hex": info_resp.payload.hex(),
+                            "config_status": f"0x{cfg.status:02x}",
+                            "field1_hex": cfg.field1.hex(),
+                            "field2_hex": cfg.field2.hex(),
+                            "field3_hex": cfg.field3.hex(),
+                            "field4_hex": cfg.field4.hex(),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"ModuleInfo : {info_text or info_resp.payload.hex()} (status=0x{info_resp.status:02x})")
+                print(
+                    f"ModuleCfg  : f1={cfg.field1.hex()} f2={cfg.field2.hex()} "
+                    f"f3={cfg.field3.hex()} (status=0x{cfg.status:02x})"
+                )
+            return 0
+
+        if args.action == "enroll":
+            uid = bytes.fromhex(args.user_id)
+            steps_ok: list[dict[str, object]] = []
+            for step in range(1, 7):
+                if args.poll:
+                    detected = False
+                    for _ in range(max(1, args.max_polls)):
+                        if detect_finger(transport).finger_present:
+                            detected = True
+                            break
+                        time.sleep(args.interval)
+                    if not detected:
+                        print(f"Error: Timed out waiting for finger on enrollment press {step}/6.", file=sys.stderr)
+                        return 1
+                step_resp = enroll_finger_step(transport, uid, step)
+                steps_ok.append({"step": step, "ok": step_resp.ok, "status": f"0x{step_resp.status:02x}"})
+                if not args.json:
+                    print(
+                        f"[step {step}/6] EnrollStep: {'OK' if step_resp.ok else 'FAILED'} (0x{step_resp.status:02x})"
+                    )
+                if not step_resp.ok:
+                    return 1
+            commit_resp = enroll_finger_commit(transport, uid, args.finger_id, args.role, args.name)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "enrolled": commit_resp.ok,
+                            "finger_id": args.finger_id,
+                            "role": args.role,
+                            "name": args.name,
+                            "commit_status": f"0x{commit_resp.status:02x}",
+                            "steps": steps_ok,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(
+                    f"EnrollCommit(slot={args.finger_id}, name={args.name!r}): "
+                    f"{'OK' if commit_resp.ok else 'FAILED'} (0x{commit_resp.status:02x})"
+                )
+            return 0 if commit_resp.ok else 1
+
         polls = args.max_polls if args.poll else 1
         for i in range(polls):
             fp = detect_finger(transport)
@@ -206,13 +320,27 @@ def _cmd_finger(args: argparse.Namespace) -> int:
 
 
 def _cmd_unlock(args: argparse.Namespace) -> int:
-    pw = args.password if args.password is not None else getpass.getpass("Device password: ")
+    method = args.method
+    if args.admin and method == "checkin":
+        method = "password"
+
+    strategy: AuthStrategy
+    if method == "finger":
+        strategy = BiometricAuthStrategy(poll=args.poll, max_polls=args.max_polls, interval_s=args.interval)
+    else:
+        pw = args.password if args.password is not None else getpass.getpass("Device password: ")
+        pw_bytes = pw.encode("utf-8")
+        if method == "password":
+            strategy = DirectPasswordAuthStrategy(password=pw_bytes, is_admin=args.admin)
+        else:
+            strategy = CheckInSdAuthStrategy(password=pw_bytes, is_admin=args.admin)
+
     transport = _open_transport(args.device, mock=args.mock)
     connected = DisconnectedDevice().connect(transport)
     try:
-        auth = connected.authenticate(pw.encode("utf-8"), admin=args.admin)
+        auth = connected.authenticate(strategy)
         unlocked = auth.unlock_privdisk()
-        print(f"PrivDisk unlocked on {args.device}.")
+        print(f"PrivDisk unlocked on {transport.device_path} via {strategy.name}.")
         if platform.system() == "Linux":
             print(
                 "Tip: If LUN 1 does not auto-mount, run: "
@@ -304,8 +432,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    discover_p = subparsers.add_parser("discover", help="Discover attached Anchuan SCCII USB Keys via Linux sysfs.")
+    discover_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    discover_p.set_defaults(func=_cmd_discover)
+
     probe_p = subparsers.add_parser("probe", help="Read-only INQUIRY + firmware/SN/finger/auth probe.")
-    probe_p.add_argument("device", help=r"Device path (Linux: /dev/sg2, Windows: \\.\E:)")
+    probe_p.add_argument("device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:)")
     probe_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport for offline testing.")
     probe_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     probe_p.set_defaults(func=_cmd_probe)
@@ -313,28 +445,41 @@ def build_parser() -> argparse.ArgumentParser:
     finger_p = subparsers.add_parser("finger", help="Biometric sensor polling, verification, and slot management.")
     finger_p.add_argument(
         "action",
-        choices=["detect", "auth-status", "verify", "list", "enroll-state", "delete"],
+        choices=["detect", "auth-status", "verify", "list", "enroll-state", "delete", "enroll", "info"],
         help="Biometric action to run.",
     )
-    finger_p.add_argument("device", help=r"Device path (Linux: /dev/sg2, Windows: \\.\E:)")
+    finger_p.add_argument("device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:)")
     finger_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
     finger_p.add_argument("--poll", action="store_true", help="Poll until finger is detected or max-polls reached.")
     finger_p.add_argument("--max-polls", type=int, default=20, help="Maximum poll attempts when --poll is set.")
     finger_p.add_argument("--interval", type=float, default=0.25, help="Seconds between polls.")
-    finger_p.add_argument("--user-id", default="00000000", help="4-byte hex user_id for delete (default: 00000000).")
-    finger_p.add_argument("--finger-id", type=int, default=0, help="Fingerprint slot ID (0..9) for delete.")
+    finger_p.add_argument(
+        "--user-id", default="00000000", help="4-byte hex user_id for enroll/delete (default: 00000000)."
+    )
+    finger_p.add_argument("--finger-id", type=int, default=0, help="Fingerprint slot ID (0..9) for enroll/delete.")
+    finger_p.add_argument("--role", type=int, default=0, help="Role byte for enroll (0=user, 1=admin).")
+    finger_p.add_argument("--name", default="finger", help="Label (up to 16 UTF-8 bytes) for enroll.")
     finger_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     finger_p.set_defaults(func=_cmd_finger)
 
     unlock_p = subparsers.add_parser("unlock", help="Authenticate and unlock PrivDisk (LUN 1).")
-    unlock_p.add_argument("device", help=r"Device path (Linux: /dev/sg2, Windows: \\.\E:)")
+    unlock_p.add_argument("device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:)")
+    unlock_p.add_argument(
+        "--method",
+        choices=["checkin", "password", "finger"],
+        default="checkin",
+        help="Auth strategy: checkin (3DES CalcTransKey + CheckInSD), password (direct 0xFB 0x21), or finger.",
+    )
     unlock_p.add_argument("--password", default=None, help="Password (prompts interactively if omitted).")
     unlock_p.add_argument("--admin", action="store_true", help="Use VerifyAdminPassword (0xFB 0x40).")
+    unlock_p.add_argument("--poll", action="store_true", help="Poll for finger presence when --method finger.")
+    unlock_p.add_argument("--max-polls", type=int, default=20, help="Maximum poll attempts when --poll is set.")
+    unlock_p.add_argument("--interval", type=float, default=0.25, help="Seconds between polls.")
     unlock_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
     unlock_p.set_defaults(func=_cmd_unlock)
 
     lock_p = subparsers.add_parser("lock", help="Lock PrivDisk via LogoutSD (0xFB 0x25).")
-    lock_p.add_argument("device", help=r"Device path (Linux: /dev/sg2, Windows: \\.\E:)")
+    lock_p.add_argument("device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:)")
     lock_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
     lock_p.set_defaults(func=_cmd_lock)
 
