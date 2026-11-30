@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 
 from anchuan_sccii.exceptions import TransportError
@@ -83,9 +84,18 @@ class LinuxSgIoTransport:
     def open(self) -> None:
         if self._fd is not None:
             return
+        nonblock = getattr(os, "O_NONBLOCK", 0)
         try:
-            self._fd = os.open(self._device_path, os.O_RDWR)
+            self._fd = os.open(self._device_path, os.O_RDWR | nonblock)
         except OSError as exc:
+            if exc.errno == errno.EROFS:
+                try:
+                    self._fd = os.open(self._device_path, os.O_RDONLY | nonblock)
+                    return
+                except OSError as ro_exc:
+                    raise TransportError(
+                        f"Failed to open read-only Linux SG device {self._device_path!r}: {ro_exc}"
+                    ) from ro_exc
             raise TransportError(f"Failed to open Linux SG device {self._device_path!r}: {exc}") from exc
 
     def close(self) -> None:
@@ -143,6 +153,13 @@ class LinuxSgIoTransport:
         try:
             fcntl.ioctl(self._fd, SG_IO, hdr)
         except OSError as exc:
+            if exc.errno == errno.EPERM and not self._device_path.startswith("/dev/sg"):
+                raise TransportError(
+                    f"SG_IO ioctl failed on {self._device_path!r}: {exc}. "
+                    "Linux blocks vendor SCSI opcodes on /dev/sd* and /dev/sr* without CAP_SYS_RAWIO; "
+                    "load the 'sg' driver (`sudo modprobe sg`), install udev/99-anchuan-sccii.rules, "
+                    "and target the LUN 2 /dev/sg* node (or run with sudo)."
+                ) from exc
             raise TransportError(f"SG_IO ioctl failed on {self._device_path!r}: {exc}") from exc
 
         if hdr.host_status != 0:
