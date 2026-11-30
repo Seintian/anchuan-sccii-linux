@@ -1,6 +1,7 @@
 # Anchuan SCCII USB Key / Fingerprint PrivDisk (VID 0xABCD, PID 0x1000)
+# Priority 70 ensures this file runs BEFORE systemd's 73-seat-late.rules so TAG+="uaccess" applies.
 # Install:
-#   sudo cp udev/99-anchuan-sccii.rules /etc/udev/rules.d/
+#   sudo cp udev/70-anchuan-sccii.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 
 # Raw USB device node (for libusb / pyusb userspace prototyping)
