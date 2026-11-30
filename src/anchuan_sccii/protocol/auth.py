@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from anchuan_sccii.exceptions import (
     AuthenticationError,
@@ -20,6 +20,7 @@ from anchuan_sccii.exceptions import (
     ScsiCommandError,
     TransportError,
 )
+from anchuan_sccii.profiles import DeviceProfile
 from anchuan_sccii.protocol.biometric import detect_finger, verify_finger
 from anchuan_sccii.protocol.cdb import (
     VERIFY_MODE_FINGERPRINT,
@@ -60,13 +61,36 @@ class CheckInSdAuthStrategy:
     Sequence:
     1. `SetVerifyMethod(0x5A)` (`0xFB 0x13 00 ... 5A`)
     2. `GetDataKey(sectors=1)` (`0xFB 0x26`, 512 B IN)
-    3. `proof = build_checkin_proof(password, seed_512)` (`CalcTransKey` + 3DES-EDE-ECB)
-    4. `CheckInSD(proof, flag=1)` (`0xFB 0x22`, 512 B OUT)
+    3. `proof = build_checkin_proof(password, seed_512, des_word_endian=...)` (`CalcTransKey` + 3DES-EDE-ECB)
+    4. `CheckInSD(proof, flag=...)` (`0xFB 0x22`, 512 B OUT)
     """
 
     password: bytes
     max_len: int = 0x80
-    flag: int = 0
+    flag: int | None = None
+    des_word_endian: Literal["little", "big"] | None = None
+    profile: DeviceProfile | None = None
+
+    def __post_init__(self) -> None:
+        endian = self._effective_des_word_endian
+        if endian not in ("little", "big"):
+            raise ProtocolError(f"des_word_endian must be 'little' or 'big', got {endian!r}")
+
+    @property
+    def _effective_flag(self) -> int:
+        if self.flag is not None:
+            return self.flag
+        if self.profile is not None:
+            return self.profile.capabilities.checkin_flag
+        return 0
+
+    @property
+    def _effective_des_word_endian(self) -> Literal["little", "big"]:
+        if self.des_word_endian is not None:
+            return self.des_word_endian
+        if self.profile is not None:
+            return self.profile.capabilities.des_word_endian
+        return "little"
 
     @property
     def name(self) -> str:
@@ -80,8 +104,13 @@ class CheckInSdAuthStrategy:
         try:
             execute_scsi_command(transport, build_set_verify_method(VERIFY_MODE_PASSWORD, extended=False))
             seed_resp = execute_scsi_command(transport, build_get_data_key(sectors=1))
-            proof = build_checkin_proof(self.password, seed_resp.data, max_len=self.max_len)
-            execute_scsi_command(transport, build_check_in_sd(proof, flag=self.flag))
+            proof = build_checkin_proof(
+                self.password,
+                seed_resp.data,
+                max_len=self.max_len,
+                des_word_endian=self._effective_des_word_endian,
+            )
+            execute_scsi_command(transport, build_check_in_sd(proof, flag=self._effective_flag))
         except ScsiCommandError as exc:
             raise AuthenticationError(f"Device rejected CheckInSD credentials: {exc}") from exc
 

@@ -11,6 +11,8 @@ and `UserTool.exe` (`0x00406fb0..0x00407076`) credential proof derivation:
 
 from __future__ import annotations
 
+from typing import Literal
+
 from anchuan_sccii.exceptions import ProtocolError
 from anchuan_sccii.protocol.cdb import SECTOR_SIZE, calc_trans_key
 
@@ -251,17 +253,29 @@ def diskimage_tdes_ede_ecb_encrypt(data: bytes, key_24: bytes) -> bytes:
     return _swap_u32_words(tdes_ede_ecb_encrypt(swapped_data, swapped_key))
 
 
-def build_checkin_proof(password: bytes, seed: bytes, *, max_len: int = 0x80) -> bytes:
+def build_checkin_proof(
+    password: bytes,
+    seed: bytes,
+    *,
+    max_len: int = 0x80,
+    des_word_endian: Literal["little", "big"] = "little",
+) -> bytes:
     """Build the 512-byte `CheckInSD` (`0xFB 0x22`) credential proof block.
 
     Matches `UserTool.exe` (`0x0040b4a5..0x0040b546`) and `DiskImage.dll::des_crypt`:
     - Derives 32-byte `trans_key = calc_trans_key(password, seed[:512])`
-    - Encrypts `trans_key[0:32]` (4 × 8B blocks) using `DiskImage.dll` LE-word 3DES-EDE-ECB
-      with `key_24 = trans_key[8:32]`
+    - Encrypts `trans_key[0:32]` (4 × 8B blocks) using either `DiskImage.dll`
+      little-endian-word 3DES-EDE-ECB (`des_word_endian="little"`) or standard
+      big-endian FIPS 46-3 3DES-EDE-ECB (`des_word_endian="big"`) with `key_24 = trans_key[8:32]`
     - Returns `encrypted_32 + seed[32:512]` (512 bytes)
     """
     if len(seed) < SECTOR_SIZE:
         raise ProtocolError(f"CheckInSD seed must be at least {SECTOR_SIZE} bytes, got {len(seed)}")
+    if des_word_endian not in ("little", "big"):
+        raise ProtocolError(f"des_word_endian must be 'little' or 'big', got {des_word_endian!r}")
     trans_key = calc_trans_key(password, seed[:SECTOR_SIZE], max_len=max_len)
-    encrypted_32 = diskimage_tdes_ede_ecb_encrypt(trans_key, trans_key[8:32])
+    if des_word_endian == "little":
+        encrypted_32 = diskimage_tdes_ede_ecb_encrypt(trans_key, trans_key[8:32])
+    else:
+        encrypted_32 = tdes_ede_ecb_encrypt(trans_key, trans_key[8:32])
     return encrypted_32 + seed[32:SECTOR_SIZE]

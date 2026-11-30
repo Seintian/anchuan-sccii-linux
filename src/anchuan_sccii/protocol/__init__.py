@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from anchuan_sccii.profiles import (
+    AISINO_FAMILY_GENERIC,
+    AISINO_SCCII_V1,
+    DEFAULT_REGISTRY,
+    DeviceCapabilities,
+    DeviceProfile,
+    DeviceProfileRegistry,
+)
 from anchuan_sccii.protocol.auth import (
     AuthStrategy,
     BiometricAuthStrategy,
@@ -145,6 +153,8 @@ from anchuan_sccii.protocol.pcap_parser import (
 )
 
 __all__ = [
+    "AISINO_FAMILY_GENERIC",
+    "AISINO_SCCII_V1",
     "AUTH_BLOCK_SIZE",
     "AuthStrategy",
     "BIO_OP_CAPTURE_IMAGE",
@@ -172,6 +182,10 @@ __all__ = [
     "CheckInSdAuthStrategy",
     "CosApdu",
     "CosResponse",
+    "DEFAULT_REGISTRY",
+    "DeviceCapabilities",
+    "DeviceProfile",
+    "DeviceProfileRegistry",
     "DirectPasswordAuthStrategy",
     "ENROLL_PRESS_COUNT",
     "EnrollStateResult",
