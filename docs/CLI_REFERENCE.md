@@ -1,0 +1,201 @@
+# `anchuan-ctl` — Comprehensive Command-Line Interface Reference
+
+This document provides the complete operational specification for the `anchuan-ctl` userspace utility (package `anchuan-sccii-linux`, version `0.2.0`). All subcommands, flags, default values, exit codes, and underlying SCSI Command Descriptor Block (CDB) exchanges are documented directly from [src/anchuan_sccii/cli.py](../src/anchuan_sccii/cli.py).
+
+---
+
+## 1. Global Synopsis & Conventions
+
+```text
+anchuan-ctl [--version] <command> [arguments...]
+```
+
+| Global Option | Description |
+|---|---|
+| `-h`, `--help` | Display usage information for the root utility or a specific subcommand and exit with status `0`. |
+| `--version` | Emit the installed `anchuan-ctl` version string and exit with status `0`. |
+
+### 1.1 Device Targeting Semantics
+
+Subcommands that communicate with hardware accept a positional `device` operand:
+
+- **`auto`** *(Linux)*: Invokes Linux `sysfs` auto-discovery (`discover_linux_devices`) to locate an attached Anchuan SCCII USB Key (`VID 0xABCD`, `PID 0x1000`) and automatically selects the control Logical Unit Number (LUN 2, virtual CD-ROM). Preference is given to its SCSI Generic character device (`/dev/sgX`); if the `sg` kernel module is absent, resolution falls back to the CD-ROM block node (`/dev/srX`).
+- **Explicit OS Path**:
+  - Linux: `/dev/sgX` (recommended for unprivileged vendor SCSI pass-through) or `/dev/srX` (requires `CAP_SYS_RAWIO`).
+  - Windows: `\\.\E:` (drive letter assigned to LUN 2) or `\\.\PHYSICALDRIVE<n>`.
+- **`--mock`**: Bypasses OS device nodes and instantiates the deterministic in-memory `MockScsiTransport` for offline testing and continuous integration.
+
+### 1.2 Exit Codes
+
+| Exit Code | Semantics |
+|---:|---|
+| `0` | Operation completed successfully (e.g., probe succeeded, device discovered, fingerprint matched, or PrivDisk unlocked/locked). |
+| `1` | Domain error (`AnchuanError`, including transport, authentication, protocol, or state-transition failures), missing target device/file, or negative verification result (`VerifyFinger` non-match, `DeleteFinger`/`Enroll` failure, or empty `discover`). |
+| `2` | Command-line argument parsing error (`argparse`). |
+
+---
+
+## 2. Subcommand Reference
+
+### 2.1 `discover` — Linux `sysfs` Device & LUN Topology Discovery
+
+Scans `/sys/class/scsi_device` and parent USB descriptors to enumerate all attached Anchuan SCCII USB Keys (`VID 0xABCD`, `PID 0x1000`), map their three SCSI LUNs (`public-disk`, `privdisk`, `cdrom-control`), verify whether the Linux `sg` kernel module is loaded, and report the SCSI host rescan path.
+
+```text
+anchuan-ctl discover [--json]
+```
+
+| Option | Type / Default | Description |
+|---|---|---|
+| `--json` | flag (`false`) | Emit a JSON array of discovered `AnchuanDeviceInfo` records. |
+
+- **Underlying I/O:** Read-only `sysfs` traversal (zero SCSI commands issued; requires no elevated privileges).
+- **JSON Schema Fields:** `usb_bus_id`, `vid`, `pid`, `scsi_host`, `sg_module_loaded`, `control_device`, `needs_sg_module`, `rescan_path`, `luns[]` (`scsi_id`, `host`, `lun`, `scsi_type`, `role`, `vendor`, `model`, `block_device`, `sg_device`).
+- **Diagnostics:** When `needs_sg_module` is `true`, the text output emits exact remediation instructions for loading `sg` and installing [udev/99-anchuan-sccii.rules](../udev/99-anchuan-sccii.rules).
+
+---
+
+### 2.2 `probe` — Non-Destructive Hardware & Biometric Telemetry Probe
+
+Executes a strictly read-only diagnostic sequence against the target device to verify transport health, firmware identity, LUN index, hardware serial number, live capacitive sensor occupancy, and current authentication state.
+
+```text
+anchuan-ctl probe <device> [--mock] [--json]
+```
+
+| Operand / Option | Type / Default | Description |
+|---|---|---|
+| `device` | positional | Target device path (`/dev/sgX`, `auto`, `\\.\E:`, or placeholder when `--mock` is set). |
+| `--mock` | flag (`false`) | Execute against `MockScsiTransport`. |
+| `--json` | flag (`false`) | Emit structured JSON output. |
+
+- **Underlying SCSI Sequence:**
+  1. `TEST UNIT READY` (`0x00`, 6-byte CDB)
+  2. `INQUIRY` (`0x12`, 6-byte CDB, 36 B IN)
+  3. `GetFirmwareVer` (`0xFC 0x00`, 12-byte CDB, 512 B IN)
+  4. `GetDiskLun` (`0xFC 0x02`, 12-byte CDB, 1 B IN)
+  5. `GetSN` (`0xFC 0x04`, 12-byte CDB, 16 B IN)
+  6. `DetectFinger` (`0xF8` tunnel, sub-opcode `0x02`)
+  7. `VrfAuth` (`0xF8` tunnel, sub-opcode `0xAA`)
+- **JSON Fields:** `device`, `vendor`, `product`, `revision`, `pdt`, `removable`, `firmware_version`, `lun`, `serial_hex`, `finger_present`, `auth_verified`, `vrf_status_byte`.
+
+---
+
+### 2.3 `finger` — Biometric Sensor Diagnostics, Verification, and Slot Management
+
+Provides full Linux userspace control over the integrated Match-on-Chip capacitive fingerprint subsystem via the two-phase `0xF8` (`ExecuteCmd_ext`) SCSI tunnel.
+
+```text
+anchuan-ctl finger <action> <device>
+    [--mock] [--json]
+    [--poll] [--max-polls N] [--interval SECONDS]
+    [--user-id HEX8] [--finger-id SLOT] [--role ROLE] [--name LABEL]
+```
+
+#### Actions
+
+| Action | Sub-Opcode(s) | CDB Flag (`cdb[6]`) | Behavior & Semantics |
+|---|---|---|---|
+| `detect` | `0x02` (`DetectFinger`) | `0x00` | Queries live finger presence on the capacitive sensor. With `--poll`, repeats up to `--max-polls` times at `--interval` seconds until a finger is detected. |
+| `auth-status` | `0xAA` (`VrfAuth`) | `0x00` | Queries the biometric authentication state (`VERIFIED` when status byte == `0x00`, `LOCKED` otherwise). |
+| `verify` | `0x03` (`VerifyFinger`) | `0x00` | Performs 1:N Match-on-Chip fingerprint verification and returns the matched 4-byte `user_id`. Exits `0` on match, `1` on non-match. |
+| `list` | `0x04` (`ListFingers`) | `0x00` | Enumerates all enrolled fingerprint records (up to 10 slots), reporting `finger_id`, `role`, and UTF-8 `name` (16-byte fixed field). |
+| `enroll-state` | `0x0F` (`GetEnrollState`) | `0x00` | Queries whether at least one fingerprint template is currently enrolled on the hardware module. |
+| `info` | `0xFF` (`GetModuleInfo`), `0x0B` (`GetModuleConfig`) | `0x00` | Retrieves variable-length biometric module identification metadata and the 64-byte module configuration block (`field1_16b`, `field2_8b`, `field3_8b`, `field4_32b`). |
+| `enroll` | `0x07` (`EnrollFingerStep` × 6), `0x08` (`EnrollFingerCommit`) | `0x57` (`'W'`) | Executes the full 6-press biometric template acquisition workflow (`step = 1..6`), optionally waiting for finger placement before each press (`--poll`), then commits the template to slot `--finger-id` with `--user-id`, `--role`, and `--name`. |
+| `delete` | `0x06` (`DeleteFinger`) | `0x57` (`'W'`) | Permanently removes the enrolled fingerprint template at slot `--finger-id` for `--user-id`. |
+
+#### Options
+
+| Option | Type / Default | Applicable Actions | Description |
+|---|---|---|---|
+| `--mock` | flag (`false`) | all | Execute against `MockScsiTransport`. |
+| `--json` | flag (`false`) | all | Emit structured JSON output. |
+| `--poll` | flag (`false`) | `detect`, `enroll` | Poll `DetectFinger` (`0x02`) prior to reading/capturing until finger contact is detected. |
+| `--max-polls` | `int` (`20`) | `detect`, `enroll` | Maximum poll iterations when `--poll` is enabled. |
+| `--interval` | `float` (`0.25`) | `detect`, `enroll` | Delay in seconds between consecutive poll iterations. |
+| `--user-id` | `str` (`"00000000"`) | `enroll`, `delete` | 4-byte hexadecimal user identifier (8 hex characters). |
+| `--finger-id` | `int` (`0`) | `enroll`, `delete` | Target fingerprint slot index (`0..9`). |
+| `--role` | `int` (`0`) | `enroll` | Privilege role byte (`0` = standard user, `1` = administrator). |
+| `--name` | `str` (`"finger"`) | `enroll` | Human-readable slot label (encoded up to 16 UTF-8 bytes). |
+
+---
+
+### 2.4 `unlock` — Programmatic Authentication and PrivDisk Activation
+
+Authenticates the session via a selectable **Strategy Pattern** (`AuthStrategy`) implementation and transitions the Type-State session pipeline (`DisconnectedDevice` → `ConnectedDevice` → `AuthenticatedDevice` → `UnlockedPrivDisk`) by issuing `UnlockDisk` (`0xFB 0x42`).
+
+> **Hardware Note (Match-on-Chip Autonomous Unlock):** On the physical Anchuan SCCII hardware, placing an enrolled finger directly on the capacitive sensor unlocks `LUN 1` (`PrivDisk`) autonomously in firmware without invoking `anchuan-ctl unlock`. This subcommand is provided for password fallback, scripted biometric unlock, or re-enabling fingerprint verification mode.
+
+```text
+anchuan-ctl unlock <device>
+    [--method {checkin,password,finger}]
+    [--password SECRET] [--admin]
+    [--poll] [--max-polls N] [--interval SECONDS]
+    [--mock]
+```
+
+| Option | Type / Default | Description |
+|---|---|---|
+| `--method` | `checkin` \| `password` \| `finger` (`checkin`) | Selects the authentication strategy (see table below). When `--admin` is specified alongside the default `checkin`, the CLI automatically selects `password` (`VerifyAdminPassword`). |
+| `--password` | `str` (`None`) | Credential for `checkin` or `password` methods. If omitted, prompts securely via `getpass.getpass()` without terminal echo. |
+| `--admin` | flag (`false`) | Authenticate with administrator privileges (`VerifyAdminPassword`, `0xFB 0x40`). |
+| `--poll` | flag (`false`) | Poll `DetectFinger` before calling `VerifyFinger` when `--method finger` is selected. |
+| `--max-polls` | `int` (`20`) | Maximum poll iterations when `--poll` is enabled. |
+| `--interval` | `float` (`0.25`) | Delay in seconds between poll attempts. |
+| `--mock` | flag (`false`) | Execute against `MockScsiTransport`. |
+
+#### Authentication Strategies
+
+| `--method` | Strategy Class | Wire Protocol Sequence |
+|---|---|---|
+| `checkin` *(default)* | `CheckInSdAuthStrategy` | `SetVerifyMethod(0x5A)` (`0xFB 0x13`) → `GetDataKey` (`0xFB 0x26`, 512 B IN) → `CalcTransKey` (iterative SHA-256) + 3-key 3DES-EDE-ECB proof → `CheckInSD` (`0xFB 0x22`, 512 B OUT) → `UnlockDisk` (`0xFB 0x42`). |
+| `password` | `DirectPasswordAuthStrategy` | Sector-padded `VerifyPassword` (`0xFB 0x21`) or `VerifyAdminPassword` (`0xFB 0x40`, with `--admin`) → `UnlockDisk` (`0xFB 0x42`). |
+| `finger` | `BiometricAuthStrategy` | `SetVerifyMethod_ex(0xA5)` (`0xFB 0x13 0x55`) → optional `DetectFinger` polling (`0xF8 0x02`) → `VerifyFinger` (`0xF8 0x03`) → `UnlockDisk` (`0xFB 0x42`). |
+
+---
+
+### 2.5 `lock` — Immediate Hardware PrivDisk Lock (`LogoutSD`)
+
+Terminates the active PrivDisk session in hardware by issuing `LogoutSD` (`0xFB 0x25`), returning `LUN 1` to its locked (`0 B`) state without physically unplugging the USB device.
+
+```text
+anchuan-ctl lock <device> [--mock]
+```
+
+| Operand / Option | Type / Default | Description |
+|---|---|---|
+| `device` | positional | Target device path (`auto`, `/dev/sgX`, `\\.\E:`). |
+| `--mock` | flag (`false`) | Execute against `MockScsiTransport`. |
+
+- **Operational Recommendation:** Unmount the PrivDisk filesystem (e.g., `udisksctl unmount -b /dev/sdc1`) prior to invoking `anchuan-ctl lock auto` to guarantee clean filesystem buffer flush.
+
+---
+
+### 2.6 `parse-capture` — USBPcap / BOT SCSI Transaction Decoder
+
+Parses raw USB Mass Storage Bulk-Only Transport (BOT) packet captures (`.pcapng` or raw binary streams), extracts paired Command Block Wrappers (`USBC`, `0x43425355`) and Command Status Wrappers (`USBS`, `0x53425355`), and annotates recovered Anchuan vendor opcodes (`0xF7`, `0xF8`, `0xFB`, `0xFC`).
+
+```text
+anchuan-ctl parse-capture <capture> [--all] [--json]
+```
+
+| Operand / Option | Type / Default | Description |
+|---|---|---|
+| `capture` | positional (`Path`) | Path to a `.pcapng` or raw USB capture file. |
+| `--all` | flag (`false`) | Include standard SCSI disk commands (by default, only vendor-specific SCSI commands `>= 0xC0` are displayed). |
+| `--json` | flag (`false`) | Emit a JSON array of decoded `ScsiTransaction` objects. |
+
+---
+
+### 2.7 `spec` — Protocol Specification Summary
+
+Outputs a structured summary of the recovered hardware profile, transport IOCTLs, and vendor SCSI opcode tables derived from static binary analysis.
+
+```text
+anchuan-ctl spec [--json]
+```
+
+| Option | Type / Default | Description |
+|---|---|---|
+| `--json` | flag (`false`) | Emit the specification dictionary as formatted JSON. |
