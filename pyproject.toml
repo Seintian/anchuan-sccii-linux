@@ -6,7 +6,6 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-usb = ["pyusb>=1.2.1"]
 dev = ["pytest>=8.0", "pytest-cov>=5.0", "ruff>=0.8.0"]
 
 [project.scripts]
