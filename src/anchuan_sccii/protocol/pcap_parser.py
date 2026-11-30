@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -83,6 +84,8 @@ def classify_cdb(cdb: bytes) -> tuple[str, bool]:
     if op == OP_COS_TUNNEL:
         return ("VENDOR:SendCosCmd(0xF7)", True)
     if op == OP_EXECUTE_CMD:
+        if len(cdb) > 6 and cdb[6] == 0x57:
+            return ("VENDOR:ExecuteCmd(0xF8,write)", True)
         return ("VENDOR:ExecuteCmd(0xF8)", True)
     if op == OP_DEVICE_INFO and len(cdb) > 1:
         return (_VENDOR_0XFC_LABELS.get(cdb[1], f"VENDOR:0xFC:{cdb[1]:02x}"), True)
@@ -130,7 +133,7 @@ class ScsiTransaction:
 def parse_usbpcap_bytes(raw: bytes, *, include_standard: bool = False) -> list[ScsiTransaction]:
     """Scan raw capture bytes for 31-byte USBC CBW and 13-byte USBS CSW frames."""
     pos = 0
-    pending: dict[int, int] = {}  # tag -> index into transactions list
+    pending: dict[int, deque[int]] = {}  # tag -> FIFO queue of indices into transactions list
     transactions: list[ScsiTransaction] = []
 
     while True:
@@ -159,13 +162,18 @@ def parse_usbpcap_bytes(raw: bytes, *, include_standard: bool = False) -> list[S
                         label=label,
                         is_vendor=is_vendor,
                     )
-                    pending[tag] = len(transactions)
+                    pending.setdefault(tag, deque()).append(len(transactions))
                     transactions.append(tx)
-            pos = idx + 4
+                pos = idx + CBW_SIZE
+            else:
+                pos = idx + 4
         elif idx == idx_csw and idx + CSW_SIZE <= len(raw):
             _sig, tag, residue, status = struct.unpack_from("<4sIIB", raw, idx)
             if tag in pending and status <= 2:
-                tx_idx = pending.pop(tag)
+                queue = pending[tag]
+                tx_idx = queue.popleft()
+                if not queue:
+                    del pending[tag]
                 old = transactions[tx_idx]
                 transactions[tx_idx] = ScsiTransaction(
                     cbw_offset=old.cbw_offset,
@@ -181,13 +189,15 @@ def parse_usbpcap_bytes(raw: bytes, *, include_standard: bool = False) -> list[S
                     csw_status=status,
                     csw_residue=residue,
                 )
-            pos = idx + 4
+                pos = idx + CSW_SIZE
+            else:
+                pos = idx + 4
         else:
             pos = idx + 4
 
     return transactions
 
 
-def parse_usbpcap_file(path: Path, *, include_standard: bool = False) -> list[ScsiTransaction]:
+def parse_usbpcap_file(path: str | Path, *, include_standard: bool = False) -> list[ScsiTransaction]:
     """Read a .pcapng or raw USB capture file and extract SCSI transactions."""
-    return parse_usbpcap_bytes(path.read_bytes(), include_standard=include_standard)
+    return parse_usbpcap_bytes(Path(path).read_bytes(), include_standard=include_standard)

@@ -33,9 +33,14 @@ class ScsiCommandError(AnchuanError):
         self.asc = asc
         self.ascq = ascq
 
+    @property
+    def sense_code(self) -> int:
+        """Return packed 24-bit `(sense_key << 16) | (asc << 8) | ascq`."""
+        return ((self.sense_key & 0x0F) << 16) | ((self.asc & 0xFF) << 8) | (self.ascq & 0xFF)
+
 
 class ProtocolError(AnchuanError):
-    """Malformed CDB, response payload, COS frame, or USBPcap capture data."""
+    """Malformed CDB, response payload, COS frame, or protocol parameters."""
 
 
 class InvalidDeviceStateError(AnchuanError):
@@ -52,3 +57,15 @@ class SessionExpiredError(AnchuanError):
 
 class DeviceDisconnectedError(TransportError):
     """Underlying USB/SCSI device vanished or reset unexpectedly during an active session."""
+
+
+__all__ = [
+    "AnchuanError",
+    "AuthenticationError",
+    "DeviceDisconnectedError",
+    "InvalidDeviceStateError",
+    "ProtocolError",
+    "ScsiCommandError",
+    "SessionExpiredError",
+    "TransportError",
+]

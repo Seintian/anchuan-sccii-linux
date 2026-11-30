@@ -16,6 +16,7 @@ from typing import Protocol, runtime_checkable
 from anchuan_sccii.exceptions import (
     AuthenticationError,
     DeviceDisconnectedError,
+    ProtocolError,
     ScsiCommandError,
     TransportError,
 )
@@ -23,37 +24,14 @@ from anchuan_sccii.protocol.biometric import detect_finger, verify_finger
 from anchuan_sccii.protocol.cdb import (
     VERIFY_MODE_FINGERPRINT,
     VERIFY_MODE_PASSWORD,
-    ScsiCommand,
     build_check_in_sd,
     build_get_data_key,
     build_set_verify_method,
     build_verify_password,
+    execute_scsi_command,
 )
 from anchuan_sccii.protocol.crypto import build_checkin_proof
-from anchuan_sccii.transport.base import ScsiResponse, ScsiTransport
-
-
-def _exec_cmd(transport: ScsiTransport, cmd: ScsiCommand) -> ScsiResponse:
-    try:
-        resp = transport.execute(
-            cmd.cdb,
-            direction=cmd.direction,
-            data_out=cmd.data_out,
-            data_in_len=cmd.data_in_len,
-        )
-    except TransportError as exc:
-        raise DeviceDisconnectedError(f"Device transport lost during {cmd.name}: {exc}") from exc
-    if not resp.ok:
-        raise ScsiCommandError(
-            f"{cmd.name} failed (status=0x{resp.status:02x}, sense=0x{resp.sense_code:06x})",
-            cdb=cmd.cdb,
-            status=resp.status,
-            sense=resp.sense,
-            sense_key=resp.sense_key,
-            asc=resp.asc,
-            ascq=resp.ascq,
-        )
-    return resp
+from anchuan_sccii.transport.base import ScsiTransport
 
 
 @runtime_checkable
@@ -87,19 +65,22 @@ class CheckInSdAuthStrategy:
     """
 
     password: bytes
-    is_admin: bool = False
     max_len: int = 0x80
 
     @property
     def name(self) -> str:
         return "checkin-sd"
 
+    @property
+    def is_admin(self) -> bool:
+        return False
+
     def authenticate(self, transport: ScsiTransport) -> None:
         try:
-            _exec_cmd(transport, build_set_verify_method(VERIFY_MODE_PASSWORD, extended=False))
-            seed_resp = _exec_cmd(transport, build_get_data_key(sectors=1))
+            execute_scsi_command(transport, build_set_verify_method(VERIFY_MODE_PASSWORD, extended=False))
+            seed_resp = execute_scsi_command(transport, build_get_data_key(sectors=1))
             proof = build_checkin_proof(self.password, seed_resp.data, max_len=self.max_len)
-            _exec_cmd(transport, build_check_in_sd(proof, flag=1))
+            execute_scsi_command(transport, build_check_in_sd(proof, flag=1))
         except ScsiCommandError as exc:
             raise AuthenticationError(f"Device rejected CheckInSD credentials: {exc}") from exc
 
@@ -119,8 +100,14 @@ class DirectPasswordAuthStrategy:
     def authenticate(self, transport: ScsiTransport) -> None:
         try:
             if self.verify_method is not None:
-                _exec_cmd(transport, build_set_verify_method(self.verify_method, extended=True))
-            _exec_cmd(transport, build_verify_password(self.password, admin=self.is_admin))
+                execute_scsi_command(
+                    transport,
+                    build_set_verify_method(
+                        self.verify_method,
+                        extended=(self.verify_method == VERIFY_MODE_FINGERPRINT),
+                    ),
+                )
+            execute_scsi_command(transport, build_verify_password(self.password, admin=self.is_admin))
         except ScsiCommandError as exc:
             raise AuthenticationError(f"Device rejected credentials: {exc}") from exc
 
@@ -133,16 +120,23 @@ class BiometricAuthStrategy:
     max_polls: int = 20
     interval_s: float = 0.25
     set_mode: bool = True
-    is_admin: bool = False
+
+    def __post_init__(self) -> None:
+        if self.interval_s < 0:
+            raise ProtocolError(f"Biometric poll interval must be >= 0, got {self.interval_s}")
 
     @property
     def name(self) -> str:
         return "biometric"
 
+    @property
+    def is_admin(self) -> bool:
+        return False
+
     def authenticate(self, transport: ScsiTransport) -> None:
         try:
             if self.set_mode:
-                _exec_cmd(transport, build_set_verify_method(VERIFY_MODE_FINGERPRINT, extended=True))
+                execute_scsi_command(transport, build_set_verify_method(VERIFY_MODE_FINGERPRINT, extended=True))
             if self.poll:
                 detected = False
                 for attempt in range(max(1, self.max_polls)):
@@ -157,5 +151,9 @@ class BiometricAuthStrategy:
             res = verify_finger(transport)
             if not res.matched:
                 raise AuthenticationError(f"Fingerprint verification failed (status=0x{res.status:02x}).")
+        except DeviceDisconnectedError:
+            raise
+        except TransportError as exc:
+            raise DeviceDisconnectedError(f"Device transport lost during biometric authentication: {exc}") from exc
         except ScsiCommandError as exc:
             raise AuthenticationError(f"Biometric authentication failed: {exc}") from exc

@@ -10,6 +10,27 @@ from anchuan_sccii.transport.base import DataDirection, ScsiTransport
 
 COS_CDB_16 = bytes([OP_COS_TUNNEL]) + b"\x00" * 15
 
+# ISO 7816-4 SW1 values that validly pair with SW2 = 0x00
+_ISO7816_SW1_ALLOWING_ZERO_SW2 = frozenset(
+    {
+        0x90,  # 9000: Normal processing
+        0x61,  # 6100: 256 response bytes available
+        0x62,  # 6200: Warning (state unchanged)
+        0x63,  # 6300: Warning (state changed)
+        0x64,  # 6400: Execution error (state unchanged)
+        0x65,  # 6500: Execution error (state changed)
+        0x67,  # 6700: Wrong length
+        0x68,  # 6800: Functions in CLA not supported
+        0x69,  # 6900: Command not allowed
+        0x6A,  # 6A00: Wrong parameters P1-P2
+        0x6B,  # 6B00: Wrong parameters P1-P2
+        0x6C,  # 6C00: Wrong Le (256 bytes)
+        0x6D,  # 6D00: INS not supported
+        0x6E,  # 6E00: CLA not supported
+        0x6F,  # 6F00: No precise diagnosis
+    }
+)
+
 
 @dataclass(frozen=True, slots=True)
 class CosApdu:
@@ -23,16 +44,19 @@ class CosApdu:
     le: int | None = None
 
     def to_bytes(self) -> bytes:
+        for field_name, val in (("cla", self.cla), ("ins", self.ins), ("p1", self.p1), ("p2", self.p2)):
+            if not (0 <= val <= 0xFF):
+                raise ProtocolError(f"Short APDU {field_name} must be uint8 (0..255), got {val}")
         if len(self.data) > 255:
             raise ProtocolError(f"Short APDU data exceeds 255 bytes: {len(self.data)}")
-        header = bytes([self.cla & 0xFF, self.ins & 0xFF, self.p1 & 0xFF, self.p2 & 0xFF])
+        header = bytes([self.cla, self.ins, self.p1, self.p2])
         out = bytearray(header)
         if self.data:
             out.append(len(self.data))
             out.extend(self.data)
         if self.le is not None:
-            if not (0 <= self.le <= 256):
-                raise ProtocolError(f"Short APDU Le must be 0..256, got {self.le}")
+            if not (1 <= self.le <= 256):
+                raise ProtocolError(f"Short APDU Le must be 1..256 (or None to omit), got {self.le}")
             out.append(0x00 if self.le == 256 else self.le)
         return bytes(out)
 
@@ -65,6 +89,8 @@ def build_execute_cmd_cdb(*, flag: int = 0) -> bytes:
 
     Byte 6 is set to `0x57` ('W') when `flag == 1`, otherwise `0x00`.
     """
+    if flag not in (0, 1):
+        raise ProtocolError(f"ExecuteCmd flag must be 0 or 1, got {flag}")
     buf = bytearray(12)
     buf[0] = OP_EXECUTE_CMD
     if flag == 1:
@@ -75,11 +101,11 @@ def build_execute_cmd_cdb(*, flag: int = 0) -> bytes:
 def parse_cos_response(raw: bytes, *, strip_trailing_zeros: bool = True) -> CosResponse:
     """Extract (data, SW1, SW2) from a raw SendCosCmd Phase 2 response buffer."""
     trimmed = raw.rstrip(b"\x00") if strip_trailing_zeros else raw
-    # Preserve trailing 0x00 when it is SW2 of ISO 7816-4 SW=0x9000
+    # Preserve trailing 0x00 when it is SW2 of a valid ISO 7816-4 status word (9000, 6X00)
     if (
         strip_trailing_zeros
         and trimmed
-        and trimmed[-1] == 0x90
+        and trimmed[-1] in _ISO7816_SW1_ALLOWING_ZERO_SW2
         and len(raw) > len(trimmed)
         and raw[len(trimmed)] == 0x00
     ):
@@ -94,7 +120,13 @@ def parse_cos_response(raw: bytes, *, strip_trailing_zeros: bool = True) -> CosR
     )
 
 
-def send_cos_cmd(transport: ScsiTransport, cmd: bytes | CosApdu, *, resp_len: int = 256) -> CosResponse:
+def send_cos_cmd(
+    transport: ScsiTransport,
+    cmd: bytes | CosApdu,
+    *,
+    resp_len: int = 256,
+    strip_trailing_zeros: bool = True,
+) -> CosResponse:
     """Execute the 2-phase `SendCosCmd` (0xF7) exchange on a ScsiTransport.
 
     Phase 1 (`DATA_OUT`): 16-byte `F7 00..00` CDB carrying `cmd` bytes.
@@ -130,7 +162,7 @@ def send_cos_cmd(transport: ScsiTransport, cmd: bytes | CosApdu, *, resp_len: in
             asc=read_resp.asc,
             ascq=read_resp.ascq,
         )
-    return parse_cos_response(read_resp.data)
+    return parse_cos_response(read_resp.data, strip_trailing_zeros=strip_trailing_zeros)
 
 
 def execute_vendor_cmd(transport: ScsiTransport, payload: bytes, *, flag: int = 0) -> bytes:

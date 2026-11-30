@@ -170,7 +170,7 @@ def parse_finger_records(payload: bytes) -> list[FingerRecord]:
 def detect_finger(transport: ScsiTransport) -> FingerDetectResult:
     """Poll the fingerprint sensor (`DiskImage.dll::DetectFinger`, RVA `0x4730`, opcode `0x02`)."""
     resp = execute_cmd_ext(transport, bytes([BIO_OP_DETECT_FINGER]))
-    present = bool(resp.payload[0]) if resp.payload else False
+    present = bool(resp.payload[0]) if (resp.ok and resp.payload) else False
     return FingerDetectResult(status=resp.status, finger_present=present, raw=bytes([resp.status]) + resp.payload)
 
 
@@ -317,7 +317,9 @@ def capture_finger_image_poll(transport: ScsiTransport) -> ExecuteExtResponse:
 
 def read_finger_image_chunk(transport: ScsiTransport, offset_hi: int, offset_lo: int) -> ExecuteExtResponse:
     """Read a chunk of the 160x160 raw grayscale sensor image (`UpShowImage` phase 2, opcode `0x0E`)."""
-    cmd = bytes([BIO_OP_READ_IMAGE_CHUNK, offset_hi & 0xFF, offset_lo & 0xFF])
+    if not (0 <= offset_hi <= 0xFF and 0 <= offset_lo <= 0xFF):
+        raise ProtocolError(f"offset_hi ({offset_hi}) and offset_lo ({offset_lo}) must be uint8 (0..255).")
+    cmd = bytes([BIO_OP_READ_IMAGE_CHUNK, offset_hi, offset_lo])
     return execute_cmd_ext(transport, cmd)
 
 

@@ -6,8 +6,13 @@ import hashlib
 import struct
 from dataclasses import dataclass
 
-from anchuan_sccii.exceptions import ProtocolError
-from anchuan_sccii.transport.base import DataDirection
+from anchuan_sccii.exceptions import (
+    DeviceDisconnectedError,
+    ProtocolError,
+    ScsiCommandError,
+    TransportError,
+)
+from anchuan_sccii.transport.base import DataDirection, ScsiResponse, ScsiTransport
 
 # Standard SCSI opcodes
 OP_TEST_UNIT_READY = 0x00
@@ -86,6 +91,30 @@ class SecureDiskState:
     @property
     def is_unlocked(self) -> bool:
         return self.raw_byte != 0
+
+
+def execute_scsi_command(transport: ScsiTransport, cmd: ScsiCommand) -> ScsiResponse:
+    """Execute a typed `ScsiCommand` on `transport`, mapping transport/status failures."""
+    try:
+        resp = transport.execute(
+            cmd.cdb,
+            direction=cmd.direction,
+            data_out=cmd.data_out,
+            data_in_len=cmd.data_in_len,
+        )
+    except TransportError as exc:
+        raise DeviceDisconnectedError(f"Device transport lost during {cmd.name}: {exc}") from exc
+    if not resp.ok:
+        raise ScsiCommandError(
+            f"{cmd.name} failed (status=0x{resp.status:02x}, sense=0x{resp.sense_code:06x})",
+            cdb=cmd.cdb,
+            status=resp.status,
+            sense=resp.sense,
+            sense_key=resp.sense_key,
+            asc=resp.asc,
+            ascq=resp.ascq,
+        )
+    return resp
 
 
 def _cdb12(op: int, sub: int = 0, b2: int = 0, b6: int = 0) -> bytes:
@@ -186,6 +215,8 @@ def pad_to_sectors(payload: bytes) -> bytes:
     if not payload:
         raise ProtocolError("Password/credential payload must not be empty.")
     sectors = (len(payload) + SECTOR_SIZE - 1) // SECTOR_SIZE
+    if sectors > 0xFFFF:
+        raise ProtocolError(f"Payload exceeds maximum 65535 sectors ({0xFFFF * SECTOR_SIZE} bytes), got {sectors}.")
     return payload.ljust(sectors * SECTOR_SIZE, b"\x00")
 
 
@@ -303,7 +334,7 @@ def calc_trans_key(password: bytes, seed: bytes, *, max_len: int = 0x80) -> byte
     """Derive the 32-byte transport key matching `DiskImage.dll::CalcTransKey` (RVA `0x44d0`).
 
     Algorithm recovered from `DiskImage.dll::CalcTransKey` (`0x100044d0`) & `sub_100041b0`:
-    1. `pw = password[:nul_pos]` if a NUL byte occurs within `max_len`, else `password`
+    1. `pw = password[:nul_pos]` if a NUL byte occurs within `max_len`, else `password[:max_len]`
        (when `password` is shorter than `max_len`, callers in `UserTool.exe` pass a
        NUL-terminated buffer of size `max_len = 0x80`).
     2. `digest = SHA256(pw + seed[:512])`
@@ -318,7 +349,7 @@ def calc_trans_key(password: bytes, seed: bytes, *, max_len: int = 0x80) -> byte
     # Mirror get_str_len(password, max_len): NUL-terminated within max_len bytes
     pw_buf = password.ljust(max_len, b"\x00")[:max_len]
     nul_idx = pw_buf.find(b"\x00")
-    pw = pw_buf[:nul_idx] if nul_idx != -1 else b""
+    pw = pw_buf[:nul_idx] if nul_idx != -1 else pw_buf
 
     digest = hashlib.sha256(pw + seed[:SECTOR_SIZE]).digest()
     iterations = 0
