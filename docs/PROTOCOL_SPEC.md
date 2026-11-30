@@ -1,6 +1,6 @@
 # Anchuan SCCII USB Key — Recovered SCSI Protocol Specification
 
-> **Source**: Read-only static x86 disassembly (`pefile` + `capstone`) of vendor DLLs `DEVICEIO.dll` and `CmdDll.dll` from the device's read-only virtual CD-ROM (`LUN 2`).
+> **Source**: Read-only static x86 disassembly (`pefile` + `capstone`) of vendor binaries `DEVICEIO.dll`, `CmdDll.dll`, `DiskImage.dll`, and `UserTool.exe` from the device's read-only virtual CD-ROM (`LUN 2`).
 > **Target Hardware**: Anchuan SCCII USB Fingerprint Key / PrivDisk (`VID 0xABCD`, `PID 0x1000`, USB Mass Storage BOT `08:06:50`).
 
 ---
@@ -11,7 +11,7 @@ Every claim in this specification is tagged with its verification level:
 
 | Tag | Meaning |
 |---|---|
-| **[OBSERVED]** | Directly verified from x86 machine code instructions, immediate constants, stack offsets, and IAT calls in `DEVICEIO.dll` / `CmdDll.dll`. |
+| **[OBSERVED]** | Directly verified from x86 machine code instructions, immediate constants, stack offsets, and IAT calls in `DEVICEIO.dll`, `CmdDll.dll`, `DiskImage.dll`, or `UserTool.exe`. |
 | **[INFERRED]** | Logical semantic interpretation derived from export names, parameter widths, and standard SCSI / ISO 7816-4 conventions; pending live USBPcap wire verification. |
 
 ---
@@ -133,6 +133,9 @@ Every claim in this specification is tagged with its verification level:
    - Sends `inLen` (`[ebp+0x10]`) bytes from `pInBuf` (`[ebp+0x0C]`).
 3. **Phase 2 — Read (`DATA_IN`, `direction = 1`)**:
    - Sends the same 12-byte CDB and reads exactly `512` (`0x200`) bytes into an internal stack buffer, then copies all 512 bytes to `pOutBuf` (`[ebp+0x14]`) and writes `bytesReturned` to `*pOutLen` (`[ebp+0x18]`).
+4. **`DiskImage.dll::ExecuteCmd_ext` Response Framing (RVA `0x004010`)** **[OBSERVED]**:
+   - Wraps `ExecuteCmd` for biometric and module-management sub-opcodes (`0x02`–`0x0F`, `0xAA`, `0xAB`, `0xAC`, `0xB0`, `0xFF`; see [FEATURE_MATRIX.md](FEATURE_MATRIX.md) for the complete 19-opcode table).
+   - The 512-byte Phase 2 response buffer begins with a **2-byte big-endian payload length prefix**: `resp_len = (buf[0] << 8) | buf[1]`, followed by `body = buf[2 : 2 + resp_len]`, where `body[0]` is the command status byte (`0x00` = success) and `body[1:]` carries sub-opcode-specific response fields.
 
 ---
 
@@ -168,7 +171,7 @@ Recovered from `UserTool.exe` (`0x00406fb0..0x00407076`) and `DiskImage.dll` (`C
 
 ### 5.3 Hardware Idle Auto-Lock & Unexpected USB Disconnect **[OBSERVED ON HARDWARE]**
 
-- **Observed Hardware Behavior**: After an idle period, the USB stick firmware may autonomously lock PrivDisk (`LUN 1`) and/or reset its USB connection. Once auto-locked, `LUN 1` disappears / becomes unmountable until the user re-authenticates (placing their fingerprint on the sensor or re-verifying password).
+- **Observed Hardware Behavior**: After an idle period, the USB token firmware may autonomously lock PrivDisk (`LUN 1`) and/or reset its USB connection. Once auto-locked, `LUN 1` disappears / becomes unmountable until the user re-authenticates (placing an enrolled finger on the sensor or re-verifying password).
 - **Firmware / `CmdDll.dll` Support**:
   - `CmdDll.dll` has **no** dedicated keepalive/heartbeat export; instead, `GetSDState` (`FB 44`, RVA `0x002730`) polls the live 1-byte lock state, and `TestReady` (`00`, RVA `0x0036a0`) checks media readiness **[OBSERVED]**.
   - On Linux, the userspace session layer (`anchuan_sccii.session.UnlockedPrivDisk.ensure_unlocked()`) polls `GetSDState` and raises `SessionExpiredError` (auto-lock) or `DeviceDisconnectedError` (USB reset), enabling deterministic state downgrade back to `ConnectedDevice` or `DisconnectedDevice` for clean re-authentication.

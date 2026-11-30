@@ -13,7 +13,7 @@ This project provides an open-source, cross-platform userspace control plane and
 | Subsystem | Implementation Status | Verification Basis |
 |---|---|---|
 | **Static Protocol Recovery** | **Complete** (`0xF7`, `0xF8`, `0xFB`, `0xFC`) | Disassembly of `DEVICEIO.dll`, `CmdDll.dll`, `DiskImage.dll`, and `UserTool.exe` via REA (`rea-agents@6.10.1`), `pefile`, and `capstone` ([PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md)). |
-| **Biometric Subsystem (`0xF8`)** | **Complete** (all 18 sub-opcodes implemented) | Static recovery of all `ExecuteCmd_ext` call sites (`0x00413d40..0x00414d74`); `DetectFinger` (`0x02`) and `VrfAuth` (`0xAA`) verified on live Linux hardware ([FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md)). |
+| **Biometric Subsystem (`0xF8`)** | **Complete** (all 19 sub-opcodes implemented) | Static recovery of all 18 `UserTool.exe` `ExecuteCmd_ext` call sites (`0x00413d40..0x00414d74`) plus `DiskImage.dll::PassThroughCMD` (`0xB0`); `DetectFinger` (`0x02`) and `VrfAuth` (`0xAA`) verified on live Linux hardware ([FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md)). |
 | **Cryptographic Auth (`CheckInSD`)** | **Complete** (`CalcTransKey` + FIPS 46-3 3DES-EDE-ECB) | Zero-dependency pure-Python implementation verified against NIST FIPS 46-3 known-answer vectors and `MockScsiTransport` proof checks. |
 | **Linux `SG_IO` Transport & `sysfs` Discovery** | **Verified on Live Hardware** | Verified unprivileged on Linux kernel 7.3 (`/dev/sg3`, `AisinoChip UDisk Ver0.3.9.5_8064_ofilm`, `0.2–0.4 ms` per SCSI command, `111 ms` end-to-end `probe auto`). Includes `EROFS` read-only fallback for `/dev/sr*` and actionable `EPERM` diagnostics. |
 | **Session Pipeline & Design Patterns** | **Production-Grade** | Linear **Type-State Pipeline** (`DisconnectedDevice` → `ConnectedDevice` → `AuthenticatedDevice` → `UnlockedPrivDisk`) with hardware idle auto-lock recovery (`SessionExpiredError`) and **Strategy Pattern** for both `ScsiTransport` and `AuthStrategy`. |
@@ -47,7 +47,7 @@ anchuan-sccii-linux/
 │   │   ├── cdb.py          # Typed SCSI CDB builders, response parsers, and CalcTransKey (SHA-256)
 │   │   ├── crypto.py       # Pure-Python FIPS 46-3 DES / 3DES-EDE-ECB & CheckInSD proof builder
 │   │   ├── auth.py         # Strategy Pattern: CheckInSdAuthStrategy, DirectPasswordAuthStrategy, BiometricAuthStrategy
-│   │   ├── biometric.py    # Complete 18-opcode 0xF8 ExecuteCmd_ext biometric protocol layer
+│   │   ├── biometric.py    # Complete 19-opcode 0xF8 ExecuteCmd_ext biometric protocol layer
 │   │   ├── cos.py          # Two-phase 0xF7 COS APDU and 0xF8 vendor command tunnels
 │   │   └── pcap_parser.py  # USBPcap / BOT CBW-CSW SCSI transaction decoder
 │   ├── discovery.py        # Linux sysfs multi-LUN device discovery and 'auto' target resolution
@@ -67,9 +67,9 @@ anchuan-sccii-linux/
 │   ├── HARDWARE_DISCOVERY.md
 │   ├── CAPTURE_GUIDE.md
 │   └── TECHNICAL_BRIEFING.md
-├── tools/                  # Thin compatibility wrappers delegating to `anchuan-ctl`
+├── tools/                  # Thin compatibility wrappers (`scsi_probe.py`, `parse_usbpcap_scsi.py`) delegating to `anchuan-ctl`
 └── udev/
-    └── 99-anchuan-sccii.rules
+    └── 70-anchuan-sccii.rules
 ```
 
 ---
@@ -83,8 +83,8 @@ All functionality is exposed through the `anchuan-ctl` CLI. Refer to **[docs/CLI
 | `anchuan-ctl discover [--json]` | Scans Linux `sysfs` for attached Anchuan SCCII keys, maps all three LUNs, verifies `sg` driver availability, and identifies the control device. |
 | `anchuan-ctl probe <device\|auto> [--mock] [--json]` | Executes a read-only hardware probe (`INQUIRY`, firmware version, LUN, serial number, sensor occupancy, and auth status). |
 | `anchuan-ctl finger <action> <device\|auto> [...]` | Controls the biometric subsystem: `detect`, `auth-status`, `verify`, `list`, `enroll-state`, `info`, `enroll` (6-press workflow), and `delete`. |
-| `anchuan-ctl unlock <device\|auto> [--method checkin\|password\|finger] [...]` | Authenticates via `CheckInSD` (3DES challenge-response), direct password (`--admin` supported), or fingerprint polling, then unlocks PrivDisk (`0xFB 0x42`). |
-| `anchuan-ctl lock <device\|auto> [--mock]` | Issues `LogoutSD` (`0xFB 0x25`) to immediately lock PrivDisk back to `0 B`. |
+| `anchuan-ctl unlock <device\|auto> [--method checkin\|password\|finger] [--json] [...]` | Authenticates via `CheckInSD` (3DES challenge-response), direct password (`--admin` supported), or fingerprint polling, then unlocks PrivDisk (`0xFB 0x42`). |
+| `anchuan-ctl lock <device\|auto> [--mock] [--json]` | Issues `LogoutSD` (`0xFB 0x25`) to immediately lock PrivDisk back to `0 B`. |
 | `anchuan-ctl parse-capture <file.pcapng> [--all] [--json]` | Decodes USB Mass Storage BOT CBW/CSW transactions from USBPcap captures, highlighting vendor SCSI opcodes by default. |
 | `anchuan-ctl spec [--json]` | Prints the recovered hardware profile and vendor SCSI opcode summary. |
 

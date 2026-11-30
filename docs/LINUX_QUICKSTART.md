@@ -9,7 +9,7 @@ This guide describes the permanent, non-root Linux configuration and daily opera
 Install the package and development dependencies via [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
-git clone git@github.com:Seintian/anchuan-sccii-linux.git
+git clone https://github.com/Seintian/anchuan-sccii-linux.git
 cd anchuan-sccii-linux
 uv sync --all-extras
 uv tool install --editable .
@@ -28,13 +28,19 @@ Execute the following one-time configuration to enable persistent, unprivileged 
 sudo modprobe sg
 echo sg | sudo tee /etc/modules-load.d/sg.conf
 
-# Install udev rules granting session-scoped access (TAG+="uaccess") for VID 0xABCD, PID 0x1000
-sudo cp udev/99-anchuan-sccii.rules /etc/udev/rules.d/
+# Install udev rules granting session-scoped access (TAG+="uaccess") and plugdev group permissions for VID 0xABCD, PID 0x1000
+# Note: The 70- prefix ensures evaluation prior to systemd's 73-seat-late.rules so TAG+="uaccess" ACLs are applied.
+sudo cp udev/70-anchuan-sccii.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
-*(If existing `/dev/sg*` nodes do not immediately reflect the updated ACL, disconnect and reconnect the USB device once.)*
+The provided rule file ([udev/70-anchuan-sccii.rules](../udev/70-anchuan-sccii.rules)) applies `MODE="0660"`, `GROUP="plugdev"`, and `TAG+="uaccess"` across three kernel subsystems:
+- `scsi_generic` (`/dev/sg*`): Primary unprivileged `SG_IO` transport for all three LUNs.
+- `usb`: Raw USB device node access for low-level diagnostics.
+- `hidraw*`: Fallback rule if the device enumerates a HID interface in an alternate firmware mode.
+
+On headless or remote SSH sessions where `systemd-logind` seat ACLs (`uaccess`) are inactive, add the target user account to the `plugdev` group (`sudo usermod -aG plugdev "$USER"`). *(If existing `/dev/sg*` nodes do not immediately reflect the updated ACL, disconnect and reconnect the USB device once.)*
 
 ---
 
@@ -94,7 +100,7 @@ udisksctl mount -b /dev/sdc1
 If the kernel does not automatically re-read the partition table after hardware unlock, trigger a targeted SCSI host rescan using the `rescan` path reported by `anchuan-ctl discover`:
 
 ```bash
-echo "- - -" | sudo tee /sys/class/scsi_host/host1/scan
+echo "- - -" | sudo tee /sys/class/scsi_host/<hostN>/scan
 ```
 
 ### 5.2 Programmatic Unlock & Immediate Lock via `anchuan-ctl`
@@ -122,7 +128,7 @@ For the complete specification of all CLI subcommands and options, refer to [CLI
 For defense-in-depth software encryption of directories stored on PrivDisk (e.g., `protected/`):
 
 ```bash
-uv tool install --editable /home/chrst/repos/privvault
-privvault status /run/media/$USER/CHRIS-PRIV/protected
-privvault decrypt /run/media/$USER/CHRIS-PRIV/protected
+uv tool install --editable ../privvault
+privvault status /run/media/$USER/<PRIVDISK_LABEL>/protected
+privvault decrypt /run/media/$USER/<PRIVDISK_LABEL>/protected
 ```

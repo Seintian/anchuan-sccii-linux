@@ -4,7 +4,7 @@
 
 - **Device Identifier String:** `"安创SCCII USB Key开发"` (Anchuan SCCII USB Key Development)
 - **Hardware Type:** Composite USB security token / PrivDisk combining a cryptographic USB Key and an integrated fingerprint sensor.
-- **Current Status:** Works on Windows 11 via vendor utilities/drivers (`UserTool.exe`, `CmdDll.dll`, `DEVICEIO.dll`, `DiskImage.dll` on the embedded virtual CD-ROM); no official Linux driver or SDK is available from the vendor.
+- **Current Status:** Officially supported only on Windows via vendor binaries (`UserTool.exe`, `CmdDll.dll`, `DEVICEIO.dll`, `DiskImage.dll` on the embedded virtual CD-ROM); no official Linux driver or SDK is distributed by the vendor. Full Linux userspace interoperability is now implemented and hardware-verified in this repository (`anchuan-sccii-linux` v0.2.0, CLI `anchuan-ctl`).
 - **Goal:** Implement Linux userspace support (for PrivDisk unlock, fingerprint management/authentication, and/or cryptographic operations) by identifying the USB/SCSI transport protocol and mapping commands to standard Linux frameworks (`SG_IO` / `libusb`, `libfprint`, `pcsc-lite`, etc.).
 
 ## 2. Hardware & Protocol Architecture Overview
@@ -27,9 +27,9 @@ Chinese commercial USB Keys with integrated fingerprint readers typically use on
 - **Fingerprint Authentication:** `libfprint` / `fprintd` or standalone CLI / PAM module.
 - **Cryptographic Operations:** `pcsc-lite`, OpenSC / GmSSL (if SKF/PKCS#11 is present).
 
-## 5. Implementation Roadmap
+## 5. Implementation Status & Future Work
 
-1. Complete static analysis of the vendor `UserTool` binaries (`DEVICEIO.dll`, `CmdDll.dll`, `UserTool.exe`) using REA to recover exact SCSI CDB layouts, opcodes, and command/response structures.
-2. Correlate static findings with live USBPcap captures on Windows 11 (device init, fingerprint verify/unlock, enroll, lock) and Linux `lsusb -v -d abcd:1000` output.
-3. Build a minimal Linux userspace prototype in Python (`tools/`) reproducing device detection, status query, fingerprint verification, and PrivDisk unlock over Linux `SG_IO`.
-4. Package as a clean Linux CLI tool and/or `libfprint` / PAM integration.
+1. **Completed — Static Binary Analysis:** Full disassembly of `DEVICEIO.dll`, `CmdDll.dll`, `DiskImage.dll`, and `UserTool.exe` via REA (`rea-agents@6.10.1`), `pefile`, and `capstone` recovered all four vendor SCSI opcode families (`0xF7`, `0xF8`, `0xFB`, `0xFC`), the `CalcTransKey` + FIPS 46-3 3DES-EDE-ECB authentication derivation, and all 19 `0xF8` (`ExecuteCmd_ext`) biometric sub-opcodes ([PROTOCOL_SPEC.md](PROTOCOL_SPEC.md), [FEATURE_MATRIX.md](FEATURE_MATRIX.md)).
+2. **Completed — Linux Userspace Driver & CLI (`v0.2.0`):** Implemented as a modular Python package (`src/anchuan_sccii/`) exposing `anchuan-ctl` with Linux `SG_IO` transport, `sysfs` multi-LUN auto-discovery, a linear Type-State session pipeline, and unprivileged `udev` rules (`udev/70-anchuan-sccii.rules`), verified on live Linux kernel 7.3 hardware.
+3. **Optional Wire-Level Validation:** Cross-validate remaining write/enrollment status bytes and `GetDiskInfoTable` (`0xFC 0x20`) / `GetModuleConfig` (`0xF8 0x0B`) internal field layouts against live `USBPcap` / `usbmon` captures (`anchuan-ctl parse-capture`).
+4. **Future Ecosystem Integration:** Optional `libfprint` / `fprintd` driver or PAM module integration atop the verified `0xF8` biometric transport layer.

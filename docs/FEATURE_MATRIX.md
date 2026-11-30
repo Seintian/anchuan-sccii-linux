@@ -13,7 +13,7 @@ Complete hardware/software capability matrix grounded in static disassembly of *
 | **Default Initial Password** | `"456789"` | Manual §2.1 |
 | **Raw Fingerprint Sensor Image** | `0x6400` = **25,600 bytes** (**160×160** 8-bit grayscale) | `DiskImage.dll::UpShowImage` (`0x47b0`) |
 | **Transport Key Derivation** | **SHA-256** (`0x6a09e667`) + DES (`des_crypt`) | `DiskImage.dll::CalcTransKey` (`0x44d0`) & `des_crypt` (`0x1940`) |
-| **Idle Auto-Lock** | PrivDisk (`LUN 1`) auto-locks / device stalls after idle timeout; re-touching finger re-mounts PrivDisk | Live hardware observation |
+| **Idle Auto-Lock** | PrivDisk (`LUN 1`) autonomously locks and the device may stall after an idle timeout; subsequent biometric verification re-exposes PrivDisk | Live hardware observation |
 
 ## 2. Confirmed SCSI CDB Commands (`DEVICEIO.dll`, `CmdDll.dll`, `DiskImage.dll`)
 
@@ -35,7 +35,7 @@ Complete hardware/software capability matrix grounded in static disassembly of *
 
 ## 3. Recovered `ExecuteCmd_ext` (`0xF8`) Biometric Sub-Opcode Table (`DiskImage.dll` + `UserTool.exe`)
 
-All 18 `ExecuteCmd_ext` call sites in `UserTool.exe` (`0x00413d40..0x00414d74`) and all `DiskImage.dll` wrappers are now decoded and implemented in `src/anchuan_sccii/protocol/biometric.py`:
+All 19 `ExecuteCmd_ext` sub-opcodes—covering all 18 call sites in `UserTool.exe` (`0x00413d40..0x00414d74`) plus `DiskImage.dll::PassThroughCMD` (`0xB0`, RVA `0x4a20`)—are decoded and implemented in `src/anchuan_sccii/protocol/biometric.py`:
 
 | Sub-Opcode | Request Layout (`len`) | `flag` (`cdb[6]`) | Response Body `[status, ...]` | Source / Confirmed Role | Status |
 |---|---:|---:|---|---|---|

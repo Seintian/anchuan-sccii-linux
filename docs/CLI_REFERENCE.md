@@ -30,7 +30,7 @@ Subcommands that communicate with hardware accept a positional `device` operand:
 | Exit Code | Semantics |
 |---:|---|
 | `0` | Operation completed successfully (e.g., probe succeeded, device discovered, fingerprint matched, or PrivDisk unlocked/locked). |
-| `1` | Domain error (`AnchuanError`, including transport, authentication, protocol, or state-transition failures), missing target device/file, or negative verification result (`VerifyFinger` non-match, `DeleteFinger`/`Enroll` failure, or empty `discover`). |
+| `1` | Domain error (`AnchuanError`, including transport, authentication, protocol, or state-transition failures), missing target device/file, poll timeout (`finger detect --poll` or `finger enroll --poll`), or negative verification result (`VerifyFinger` non-match, `DeleteFinger`/`Enroll` failure, or empty `discover`). |
 | `2` | Command-line argument parsing error (`argparse`). |
 
 ---
@@ -51,7 +51,7 @@ anchuan-ctl discover [--json]
 
 - **Underlying I/O:** Read-only `sysfs` traversal (zero SCSI commands issued; requires no elevated privileges).
 - **JSON Schema Fields:** `usb_bus_id`, `vid`, `pid`, `scsi_host`, `sg_module_loaded`, `control_device`, `needs_sg_module`, `rescan_path`, `luns[]` (`scsi_id`, `host`, `lun`, `scsi_type`, `role`, `vendor`, `model`, `block_device`, `sg_device`).
-- **Diagnostics:** When `needs_sg_module` is `true`, the text output emits exact remediation instructions for loading `sg` and installing [udev/99-anchuan-sccii.rules](../udev/99-anchuan-sccii.rules).
+- **Diagnostics:** When `needs_sg_module` is `true`, the text output emits exact remediation instructions for loading `sg` and installing [udev/70-anchuan-sccii.rules](../udev/70-anchuan-sccii.rules).
 
 ---
 
@@ -96,7 +96,7 @@ anchuan-ctl finger <action> <device|auto>
 
 | Action | Sub-Opcode(s) | CDB Flag (`cdb[6]`) | Behavior & Semantics |
 |---|---|---|---|
-| `detect` | `0x02` (`DetectFinger`) | `0x00` | Queries live finger presence on the capacitive sensor. With `--poll`, repeats up to `--max-polls` times at `--interval` seconds until a finger is detected. |
+| `detect` | `0x02` (`DetectFinger`) | `0x00` | Queries live finger presence on the capacitive sensor. With `--poll`, repeats up to `--max-polls` times at `--interval` seconds until a finger is detected, exiting `0` on detection or `1` on poll timeout (matching `enroll --poll`). |
 | `auth-status` | `0xAA` (`VrfAuth`) | `0x00` | Queries the biometric authentication state (`VERIFIED` when status byte == `0x00`, `LOCKED` otherwise). |
 | `verify` | `0x03` (`VerifyFinger`) | `0x00` | Performs 1:N Match-on-Chip fingerprint verification and returns the matched 4-byte `user_id`. Exits `0` on match, `1` on non-match. |
 | `list` | `0x04` (`ListFingers`) | `0x00` | Enumerates all enrolled fingerprint records (up to 10 slots), reporting `finger_id`, `role`, and UTF-8 `name` (16-byte fixed field). |
@@ -121,6 +121,19 @@ anchuan-ctl finger <action> <device|auto>
 | `--role ROLE` | `int` (`0`) | `enroll` | unsigned byte `0..255` (`0` = standard user, `1` = administrator) | Privilege role byte recorded in the slot header. |
 | `--name LABEL` | `str` (`"finger"`) | `enroll` | UTF-8 string (NUL-padded / truncated to 16 bytes) | Human-readable slot label stored on the device. |
 
+#### JSON Output Schemas (`--json`)
+
+| Action | JSON Structure & Fields |
+|---|---|
+| `detect` | One JSON object per poll iteration (newline-delimited JSON when `--poll` runs multiple iterations): `{"poll": int, "finger_present": bool, "status": "0x.."}`. |
+| `auth-status` | `{"auth_verified": bool, "status": "0x.."}`. |
+| `verify` | `{"matched": bool, "user_id_hex": str, "status": "0x.."}`. |
+| `list` | JSON array of slot records: `[{"finger_id": int, "role": int, "name": str}, ...]`. |
+| `enroll-state` | `{"has_enrolled_fingers": bool, "flag": "0x..", "status": "0x.."}`. |
+| `info` | `{"module_info": str, "module_info_hex": str, "config_status": "0x..", "field1_hex": str, "field2_hex": str, "field3_hex": str, "field4_hex": str}`. |
+| `enroll` | `{"enrolled": bool, "finger_id": int, "role": int, "name": str, "commit_status": "0x..", "steps": [{"step": int, "ok": bool, "status": "0x.."}, ...]}` (emitted on commit or step failure). |
+| `delete` | `{"deleted": bool, "finger_id": int, "status": "0x.."}`. |
+
 #### Representative Examples
 
 ```bash
@@ -144,7 +157,7 @@ anchuan-ctl unlock <device|auto>
     [--method {checkin,password,finger}]
     [--password SECRET] [--admin]
     [--poll] [--max-polls N] [--interval SECONDS]
-    [--mock]
+    [--mock] [--json]
 ```
 
 | Operand / Option | Kind / Default | Valid Values & Placeholder Semantics | Description |
@@ -152,11 +165,12 @@ anchuan-ctl unlock <device|auto>
 | `<device\|auto>` | positional (required) | `auto` (Linux `sysfs` auto-discovery), `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, or placeholder with `--mock` | Target SCSI device node. |
 | `--method` | `str` (`checkin`) | `checkin` \| `password` \| `finger` | Selects the authentication strategy (see table below). When `--admin` is specified alongside the default `checkin`, the CLI automatically selects `password` (`VerifyAdminPassword`). |
 | `--password SECRET` | `str` (`None`) | UTF-8 string (ignored for `--method finger`) | Credential for `checkin` or `password` methods. If omitted, prompts securely via `getpass.getpass()` without terminal echo. |
-| `--admin` | flag (`false`) | boolean switch | Authenticate with administrator privileges (`VerifyAdminPassword`, `0xFB 0x40`). |
+| `--admin` | flag (`false`) | boolean switch | Authenticate with administrator privileges (`VerifyAdminPassword`, `0xFB 0x40`). Ignored when `--method finger` is explicitly selected. |
 | `--poll` | flag (`false`) | boolean switch (`--method finger` only) | Poll `DetectFinger` before calling `VerifyFinger`. |
 | `--max-polls N` | `int` (`20`) | positive integer `N >= 1` (`--method finger --poll`) | Maximum poll iterations when `--poll` is enabled. |
 | `--interval SECONDS` | `float` (`0.25`) | non-negative float `SECONDS >= 0.0` (`--method finger --poll`) | Delay in seconds between poll attempts. |
 | `--mock` | flag (`false`) | boolean switch | Execute against `MockScsiTransport`. |
+| `--json` | flag (`false`) | boolean switch | Emit structured JSON output (`{"device": str, "method": str, "unlocked": bool}`). |
 
 #### Authentication Strategies
 
@@ -173,13 +187,14 @@ anchuan-ctl unlock <device|auto>
 Terminates the active PrivDisk session in hardware by issuing `LogoutSD` (`0xFB 0x25`), returning `LUN 1` to its locked (`0 B`) state without physically unplugging the USB device.
 
 ```text
-anchuan-ctl lock <device|auto> [--mock]
+anchuan-ctl lock <device|auto> [--mock] [--json]
 ```
 
 | Operand / Option | Kind / Default | Valid Values & Placeholder Semantics | Description |
 |---|---|---|---|
 | `<device\|auto>` | positional (required) | `auto` (Linux `sysfs` auto-discovery), `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, or placeholder with `--mock` | Target SCSI device node. |
 | `--mock` | flag (`false`) | boolean switch | Execute against `MockScsiTransport`. |
+| `--json` | flag (`false`) | boolean switch | Emit structured JSON output (`{"device": str, "locked": bool, "status": "0x.."}`). |
 
 - **Operational Recommendation:** Unmount the PrivDisk filesystem (e.g., `udisksctl unmount -b /dev/sdc1`) prior to invoking `anchuan-ctl lock auto` to guarantee clean filesystem buffer flush.
 
@@ -199,6 +214,8 @@ anchuan-ctl parse-capture <capture> [--all] [--json]
 | `--all` | flag (`false`) | boolean switch | Include standard SCSI disk commands (by default, only vendor-specific SCSI commands `>= 0xC0` are displayed). |
 | `--json` | flag (`false`) | boolean switch | Emit a JSON array of decoded `ScsiTransaction` objects. |
 
+- **JSON Schema Fields (per array element):** `cbw_offset`, `csw_offset`, `tag`, `lun`, `direction`, `transfer_length`, `opcode`, `label`, `is_vendor`, `cdb_hex`, `csw_status`, `csw_residue`.
+
 ---
 
 ### 2.7 `spec` — Protocol Specification Summary
@@ -212,3 +229,5 @@ anchuan-ctl spec [--json]
 | Option | Type / Default | Description |
 |---|---|---|
 | `--json` | flag (`false`) | Emit the specification dictionary as formatted JSON. |
+
+- **JSON Schema Fields:** `device`, `vid`, `pid`, `usb_class`, `windows_ioctl`, `linux_ioctl`, `default_timeout_s`, `vendor_opcodes` (`0xF7`, `0xF8`, `0xFB`, `0xFC`).

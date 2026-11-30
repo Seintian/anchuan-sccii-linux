@@ -2,7 +2,7 @@
 
 ## 1. Windows 11 Host Enumeration (2026-11-29)
 
-Captured via Windows PnP (`Get-PnpDevice`, `Get-PnpDeviceProperty`, `Win32_CDROMDrive`) with the stick plugged in and PrivDisk unlocked.
+Captured via Windows PnP (`Get-PnpDevice`, `Get-PnpDeviceProperty`, `Win32_CDROMDrive`) with the USB token attached and PrivDisk unlocked.
 
 ### USB Device Descriptor Summary
 
@@ -41,20 +41,27 @@ The single USB Mass Storage interface exposes **3 LUNs**:
 | `autorun.inf` | 68 | 2019-04-30 | Windows autorun metadata |
 | `CD.ico` | 4,286 | 2019-04-30 | CD-ROM icon |
 
-## 2. Linux Enumeration (Pending)
+## 2. Linux Host Enumeration & Live Verification
 
-When you plug the stick into your Linux machine, run the following and paste the output below:
+Verified unprivileged on Linux kernel 7.3 with the `sg` kernel module loaded and `udev/70-anchuan-sccii.rules` installed (`anchuan-ctl discover` and `anchuan-ctl probe auto`):
+
+| Property | Observed Linux Telemetry |
+|---|---|
+| **USB VID : PID** | `0xABCD : 0x1000` (`Rev 0x0100`) |
+| **Control Node (LUN 2)** | `/dev/sg3` (backed by `/dev/sr0`, virtual CD-ROM `UserTool`) |
+| **SCSI INQUIRY** | `USB / Flash Drive (Rev 1.00, PDT 0x05)` |
+| **Firmware Version (`0xFC 0x00`)** | `AisinoChip UDisk Ver0.3.9.5_8064_ofilm` |
+| **LUN 0 (`public-disk`)** | `/dev/sdb` — Unencrypted public flash partition |
+| **LUN 1 (`privdisk`)** | `/dev/sdc` — `0 B` while locked; expands to full capacity (`49.9 G` on test unit) upon Match-on-Chip verification |
+| **Measured `SG_IO` Latency** | `0.2–0.4 ms` per SCSI transaction; `~111 ms` end-to-end `anchuan-ctl probe auto` |
+
+For manual diagnostic inspection on Linux hosts, standard kernel utilities may also be consulted:
 
 ```bash
 lsusb -v -d abcd:1000
 lsscsi -g
-dmesg | tail -n 40
+anchuan-ctl discover --json
 ```
-
-Expected Linux device nodes:
-- `/dev/sgX` (one SCSI Generic node per LUN — target LUN 2 or LUN 0 for vendor SCSI commands)
-- `/dev/sdX` (public disk, and PrivDisk once unlocked + rescanned)
-- `/dev/srX` (virtual CD-ROM `UserTool`)
 
 ## 3. Observed Hardware Idle Auto-Lock & Reset Behavior
 
