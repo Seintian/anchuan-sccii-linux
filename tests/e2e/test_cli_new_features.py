@@ -11,6 +11,7 @@ from anchuan_sccii.discovery import AnchuanDeviceInfo, ScsiLunInfo
 
 
 def test_cli_discover_found_and_empty(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
     sample = AnchuanDeviceInfo(
         usb_bus_id="1-4",
         vid="abcd",
@@ -32,6 +33,10 @@ def test_cli_discover_found_and_empty(monkeypatch: pytest.MonkeyPatch, capsys: p
     monkeypatch.setattr(cli, "discover_linux_devices", lambda: [])
     assert cli.main(["discover"]) == 1
     assert "No Anchuan SCCII USB Key" in capsys.readouterr().out
+
+    monkeypatch.setattr(cli.platform, "system", lambda: "Windows")
+    assert cli.main(["discover"]) == 1
+    assert "only supported on Linux" in capsys.readouterr().out
 
 
 def test_cli_unlock_all_methods_mock(capsys: pytest.CaptureFixture[str]) -> None:

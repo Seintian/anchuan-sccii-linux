@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,15 @@ from anchuan_sccii.discovery import discover_linux_devices, resolve_control_devi
 from anchuan_sccii.exceptions import TransportError
 from anchuan_sccii.transport.base import DataDirection
 from anchuan_sccii.transport.linux_sgio import LinuxSgIoTransport
+
+_SKIP_WIN_SYSFS = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux sysfs paths contain ':' which is illegal on Windows filesystems",
+)
+_SKIP_WIN_POSIX = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux SG_IO requires POSIX fcntl and os.O_ACCMODE",
+)
 
 
 def _build_fake_sysfs(tmp_path: Path, *, with_sg: bool) -> Path:
@@ -59,6 +69,7 @@ def _build_fake_sysfs(tmp_path: Path, *, with_sg: bool) -> Path:
     return sysfs
 
 
+@_SKIP_WIN_SYSFS
 def test_discover_linux_devices_with_sg(tmp_path: Path) -> None:
     sysfs = _build_fake_sysfs(tmp_path, with_sg=True)
     devices = discover_linux_devices(sysfs_root=sysfs)
@@ -76,6 +87,7 @@ def test_discover_linux_devices_with_sg(tmp_path: Path) -> None:
     assert resolve_control_device("/dev/sg9", sysfs_root=sysfs) == "/dev/sg9"
 
 
+@_SKIP_WIN_SYSFS
 def test_discover_linux_devices_without_sg(tmp_path: Path) -> None:
     sysfs = _build_fake_sysfs(tmp_path, with_sg=False)
     devices = discover_linux_devices(sysfs_root=sysfs)
@@ -93,6 +105,7 @@ def test_discover_empty_sysfs_and_auto_error(tmp_path: Path) -> None:
         resolve_control_device("auto", sysfs_root=tmp_path)
 
 
+@_SKIP_WIN_POSIX
 def test_linux_sgio_open_erofs_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, int]] = []
 
@@ -116,6 +129,7 @@ def test_linux_sgio_open_erofs_fallback(monkeypatch: pytest.MonkeyPatch) -> None
     assert transport.is_open is False
 
 
+@_SKIP_WIN_POSIX
 def test_linux_sgio_eperm_actionable_error(monkeypatch: pytest.MonkeyPatch) -> None:
     import fcntl
 
@@ -134,7 +148,7 @@ def test_linux_sgio_eperm_actionable_error(monkeypatch: pytest.MonkeyPatch) -> N
     transport.close()
 
 
-def test_discovery_edge_cases_and_non_linux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_discovery_dataclass_and_non_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     import platform
 
     from anchuan_sccii.discovery import AnchuanDeviceInfo, ScsiLunInfo
@@ -150,6 +164,13 @@ def test_discovery_edge_cases_and_non_linux(tmp_path: Path, monkeypatch: pytest.
     assert no_cdrom.control_lun == lun0
     assert no_cdrom.control_device == "/dev/sg0"
 
+    # Non-Linux host with default /sys returns []
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    assert discover_linux_devices() == []
+
+
+@_SKIP_WIN_SYSFS
+def test_discovery_sysfs_malformed_and_dangling(tmp_path: Path) -> None:
     # Malformed SCSI IDs, dangling symlink, non-integer type, and /sys/class/scsi_generic built-in sg
     sysfs = _build_fake_sysfs(tmp_path, with_sg=False)
     (sysfs / "class" / "scsi_generic").mkdir(parents=True)
@@ -167,7 +188,3 @@ def test_discovery_edge_cases_and_non_linux(tmp_path: Path, monkeypatch: pytest.
     assert len(devices) == 1
     assert devices[0].sg_module_loaded is True
     assert devices[0].luns[0].scsi_type == -1
-
-    # Non-Linux host with default /sys returns []
-    monkeypatch.setattr(platform, "system", lambda: "Darwin")
-    assert discover_linux_devices() == []
