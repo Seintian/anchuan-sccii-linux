@@ -143,7 +143,14 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     try:
         fw = connected.get_firmware_version()
         lun = connected.get_disk_lun()
-        sd_state = connected.get_sd_state()
+        sd_state_hex: str | None = None
+        privdisk_unlocked: bool | None = None
+        try:
+            sd_state = connected.get_sd_state()
+            sd_state_hex = f"0x{sd_state.raw_byte:02x}"
+            privdisk_unlocked = sd_state.is_unlocked
+        except ScsiCommandError:
+            pass
         try:
             sn_hex = connected.get_serial_number().hex()
         except ScsiCommandError:
@@ -160,8 +167,8 @@ def _cmd_probe(args: argparse.Namespace) -> int:
             "firmware_version": fw.version,
             "lun": lun,
             "serial_hex": sn_hex,
-            "sd_state": f"0x{sd_state.raw_byte:02x}",
-            "privdisk_unlocked": sd_state.is_unlocked,
+            "sd_state": sd_state_hex,
+            "privdisk_unlocked": privdisk_unlocked,
             "finger_present": fp.finger_present,
             "auth_verified": vrf.ok,
             "vrf_status_byte": f"0x{vrf.status:02x}",
@@ -177,7 +184,10 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         print(f"Firmware  : {result['firmware_version']}")
         print(f"LUN       : {result['lun']}")
         print(f"Serial    : {result['serial_hex']}")
-        print(f"SDState   : {'UNLOCKED' if result['privdisk_unlocked'] else 'LOCKED'} ({result['sd_state']})")
+        if privdisk_unlocked is None:
+            print("SDState   : UNSUPPORTED")
+        else:
+            print(f"SDState   : {'UNLOCKED' if privdisk_unlocked else 'LOCKED'} ({sd_state_hex})")
         print(f"Finger    : {'PRESENT' if result['finger_present'] else 'NONE'}")
         print(f"VrfAuth   : {'VERIFIED' if result['auth_verified'] else 'LOCKED'} ({result['vrf_status_byte']})")
     return 0
@@ -408,7 +418,14 @@ def _cmd_unlock(args: argparse.Namespace) -> int:
     connected = DisconnectedDevice().connect(transport)
     try:
         auth = connected.authenticate(strategy)
-        unlocked = auth.unlock_privdisk()
+        if isinstance(strategy, CheckInSdAuthStrategy) and strategy.flag == 0:
+            # Observed on live hardware (UserTool.exe 0x0040b53b): CheckInSD(flag=0)
+            # authenticates and unlocks PrivDisk (LUN 1) in a single step; issuing a
+            # follow-up UnlockDisk (0xFB 0x42) returns Check Condition sense=0x090200.
+            auth.force_disconnect()
+        else:
+            unlocked = auth.unlock_privdisk()
+            unlocked.force_disconnect()
         if args.json:
             print(
                 json.dumps(
@@ -427,7 +444,6 @@ def _cmd_unlock(args: argparse.Namespace) -> int:
                     "Tip: If LUN 1 does not auto-mount, run: "
                     "for h in /sys/class/scsi_host/host*/scan; do echo '- - -' | sudo tee $h; done"
                 )
-        unlocked.force_disconnect()
         return 0
     except Exception:
         if transport.is_open:
