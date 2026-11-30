@@ -1,88 +1,128 @@
-# Linux Quickstart & Testing Guide
+# Linux Deployment & Operational Guide
 
-Run these steps on your Linux machine when you plug in the Anchuan SCCII USB Key (`VID 0xABCD`, `PID 0x1000`).
+This guide describes the permanent, non-root Linux configuration and daily operational workflow for the **Anchuan SCCII USB Fingerprint Key / PrivDisk** (`VID 0xABCD`, `PID 0x1000`).
 
-## 1. Clone & Install
+---
+
+## 1. Installation
+
+Install the package and development dependencies via [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
 git clone git@github.com:Seintian/anchuan-sccii-linux.git
 cd anchuan-sccii-linux
 uv sync --all-extras
+uv tool install --editable .
 ```
 
-## 2. Enable the `sg` Kernel Module & Non-Root `udev` Permissions
+---
 
-Many modern Linux distributions (including Arch / CachyOS) do not load the SCSI Generic (`sg`) kernel module by default. Without `/dev/sg*`, the Linux block layer rejects unprivileged vendor SCSI opcodes (`0xF7`/`0xF8`/`0xFB`/`0xFC`) on `/dev/sr*` and `/dev/sd*` with `EPERM`.
+## 2. Persistent Kernel Module (`sg`) & Non-Root `udev` Configuration
+
+Modern Linux distributions (including Arch Linux and derivatives such as CachyOS) frequently omit the SCSI Generic (`sg`) kernel module from default boot configurations. Without `/dev/sg*` character nodes, the Linux block-layer SCSI filter (`scsi_verify_blk_ioctl`) rejects unprivileged vendor-specific opcodes (`0xF7`, `0xF8`, `0xFB`, `0xFC`) on `/dev/sr*` and `/dev/sd*` with `EPERM`.
+
+Execute the following one-time configuration to enable persistent, unprivileged userspace access across reboots:
 
 ```bash
-# Load sg immediately and persist across reboots
+# Load the sg driver immediately and persist across reboots
 sudo modprobe sg
 echo sg | sudo tee /etc/modules-load.d/sg.conf
 
-# Install non-root udev permissions
+# Install udev rules granting session-scoped access (TAG+="uaccess") for VID 0xABCD, PID 0x1000
 sudo cp udev/99-anchuan-sccii.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
-*(Unplug and re-plug the USB stick if `/dev/sg*` does not immediately pick up `0660` / `uaccess` permissions.)*
+*(If existing `/dev/sg*` nodes do not immediately reflect the updated ACL, disconnect and reconnect the USB device once.)*
 
-## 3. Auto-Discover the Device & CD-ROM Control LUN
+---
 
-```bash
-uv run anchuan-ctl discover
-# Or inspect raw USB / SCSI topology:
-lsusb -v -d abcd:1000
-lsscsi -g
-```
+## 3. Device Discovery & Multi-LUN Verification
 
-Look for the 3 LUNs of `USB Flash Drive` (`Rev 1.00`):
-- **LUN 0** (`disk`): Public flash partition
-- **LUN 1** (`disk`): PrivDisk (`CHRIS-PRIV`, gated by fingerprint/password)
-- **LUN 2** (`cd/dvd`): Virtual CD-ROM (`UserTool`) — **automatically selected when passing `auto`!**
-
-## 4. Run Live Read-Only Probe, Fingerprint Test, & Unlock
+Verify that the kernel exposes all three Logical Unit Numbers (LUNs) and that the control LUN (`LUN 2`) is mapped to a `/dev/sg*` node:
 
 ```bash
-# Use 'auto' (or explicit /dev/sg2 from `anchuan-ctl discover`)
-uv run anchuan-ctl probe auto
-uv run anchuan-ctl probe auto --json
+anchuan-ctl discover
 ```
 
-Expected output (verified against real hardware):
+Representative topology:
+- **LUN 0** (`public-disk`, block `/dev/sdb`): Unencrypted public flash partition.
+- **LUN 1** (`privdisk`, block `/dev/sdc`): Hardware-gated PrivDisk (`0 B` while locked; full capacity once authenticated).
+- **LUN 2** (`cdrom-control`, block `/dev/sr0`, generic `/dev/sgX`): Virtual CD-ROM (`UserTool`) — automatically targeted when supplying `auto` to `anchuan-ctl`.
+
+---
+
+## 4. Live Hardware Probe & Biometric Verification
+
+Execute a non-destructive read-only probe (typical execution time on settled hardware: `~110 ms` end-to-end, `0.2–0.4 ms` per SCSI transaction):
+
+```bash
+anchuan-ctl probe auto
+anchuan-ctl probe auto --json
+```
+
+Verified hardware telemetry (`AisinoChip UDisk Ver0.3.9.5_8064_ofilm`):
+- `INQUIRY  : USB / Flash Drive (Rev 1.00, PDT 0x05)`
 - `Firmware : AisinoChip UDisk Ver0.3.9.5_8064_ofilm`
 - `LUN      : 2`
-- `Finger   : NONE` (or `PRESENT` while touching sensor)
+- `Finger   : NONE` (or `PRESENT` during sensor contact)
 - `VrfAuth  : VERIFIED` / `LOCKED`
 
-Test live fingerprint sensor detection, module info, or unlock:
-```bash
-uv run anchuan-ctl finger detect auto --poll --max-polls 30 --interval 0.25
-uv run anchuan-ctl finger auth-status auto
-uv run anchuan-ctl finger info auto
-uv run anchuan-ctl finger list auto
+Inspect biometric module metadata and enrolled slots:
 
-# Unlock via CheckInSD (3DES CalcTransKey challenge-response), direct password, or fingerprint:
-uv run anchuan-ctl unlock auto --method checkin
-uv run anchuan-ctl unlock auto --method finger --poll
+```bash
+anchuan-ctl finger info auto
+anchuan-ctl finger list auto
+anchuan-ctl finger detect auto --poll --max-polls 30 --interval 0.25
 ```
 
-## 5. Mounting `CHRIS-PRIV` (LUN 1) After Touching Your Finger
+---
 
-Because the stick is Match-on-Chip, placing your enrolled finger directly on the sensor unlocks LUN 1 in hardware. If Linux does not automatically detect the newly unlocked block device, trigger a SCSI rescan:
+## 5. Unlocking, Mounting, and Locking PrivDisk (`LUN 1`)
+
+### 5.1 Autonomous Match-on-Chip Fingerprint Unlock (Default)
+
+Because biometric verification executes internally on the token's secure element (Match-on-Chip), placing an enrolled finger directly on the capacitive sensor unlocks `LUN 1` autonomously in hardware—transitioning `/dev/sdc` from `0 B` to its full partition size—without requiring any CLI invocation.
+
+Once unlocked, mount the PrivDisk partition in userspace via `udisks2`:
 
 ```bash
-lsblk -o NAME,SIZE,LABEL,FSTYPE,MOUNTPOINT
-# If LUN 1 is not visible yet, rescan SCSI hosts:
-for h in /sys/class/scsi_host/host*/scan; do echo "- - -" | sudo tee "$h"; done
+udisksctl mount -b /dev/sdc1
 ```
 
-## 6. Using `privvault` on Linux for `protected/`
+If the kernel does not automatically re-read the partition table after hardware unlock, trigger a targeted SCSI host rescan using the `rescan` path reported by `anchuan-ctl discover`:
 
 ```bash
-git clone git@github.com:Seintian/privvault.git
-cd privvault
-uv tool install .
-privvault status /mnt/chris-priv/protected
-privvault decrypt /mnt/chris-priv/protected
+echo "- - -" | sudo tee /sys/class/scsi_host/host1/scan
+```
+
+### 5.2 Programmatic Unlock & Immediate Lock via `anchuan-ctl`
+
+For password fallback, scripted biometric verification, or immediate software locking without physically removing the device:
+
+```bash
+# Password fallback (CheckInSD: CalcTransKey + 3DES-EDE-ECB challenge-response)
+anchuan-ctl unlock auto --method checkin
+
+# Scripted fingerprint verification (forces mode 0xA5, polls sensor, verifies, unlocks)
+anchuan-ctl unlock auto --method finger --poll
+
+# Clean unmount followed by immediate hardware lock back to 0 B
+udisksctl unmount -b /dev/sdc1
+anchuan-ctl lock auto
+```
+
+For the complete specification of all CLI subcommands and options, refer to [CLI_REFERENCE.md](CLI_REFERENCE.md).
+
+---
+
+## 6. Software-Layer Encryption Inside PrivDisk (`privvault`)
+
+For defense-in-depth software encryption of directories stored on PrivDisk (e.g., `protected/`):
+
+```bash
+uv tool install --editable /home/chrst/repos/privvault
+privvault status /run/media/$USER/CHRIS-PRIV/protected
+privvault decrypt /run/media/$USER/CHRIS-PRIV/protected
 ```

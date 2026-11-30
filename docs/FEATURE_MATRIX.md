@@ -59,8 +59,13 @@ All 18 `ExecuteCmd_ext` call sites in `UserTool.exe` (`0x00413d40..0x00414d74`) 
 | `0xB0` | `[0xB0, inner...]` (`1 + N` B) | `0` | `[status, inner_resp...]` | **`PassThroughCMD`** (`DiskImage.dll` `0x4a20`) — Inner pass-through command | **Implemented** (`pass_through_cmd`) |
 | `0xFF` | `[0xFF]` (1 B) | `0` | `[status, info_bytes...]` | **`GetModuleInfo`** (`UserTool.exe` `0x414780`, unused SDK wrapper) — Variable-length module info query | **Implemented** (`get_module_info`) |
 
-## 4. Remaining Wire-Verification Items
+## 4. Live Verification Status & Remaining Wire-Verification Items
 
-With the complete static opcode table above, only **live wire confirmation** remains:
-1. Capture a single clean Windows USBPcap session (`captures/`) of: fingerprint verify/unlock + list users + (optional) enroll/delete, and run `anchuan-ctl parse-capture` to confirm the exact byte values for `0x03`/`0x04`/`0x05`/`0x06`/`0x07`/`0x08`/`0x09`/`0x0A`.
-2. Run `lsusb -v -d abcd:1000` and `lsscsi -g` on Linux to confirm `/dev/sg*` LUN indexing and post-unlock SCSI rescan behavior.
+### Completed Live Linux Hardware Verification
+- **Linux `SG_IO` Transport & `sysfs` Discovery:** Verified unprivileged on Linux kernel 7.3 (`/dev/sg3`, `VID 0xABCD`, `PID 0x1000`, `AisinoChip UDisk Ver0.3.9.5_8064_ofilm`) with sub-millisecond per-command latency (`0.2–0.4 ms`) for `TestReady` (`0x00`), `INQUIRY` (`0x12`), `GetFirmwareVer` (`0xFC 0x00`), `GetDiskLun` (`0xFC 0x02`), `GetSN` (`0xFC 0x04`), `DetectFinger` (`0xF8 0x02`), and `VrfAuth` (`0xF8 0xAA`).
+- **Hardware Lock State Semantics:** Confirmed that upon cold USB attachment, `LUN 1` (`privdisk`, `/dev/sdc`) reports `0 B` until authenticated, and transitions to full capacity (`49.9 G`) upon Match-on-Chip verification.
+
+### Remaining Wire-Verification Items
+With the static opcode table and Linux transport verified, the following optional wire-level confirmations remain:
+1. Capture a clean USB traffic trace (`USBPcap` on Windows or `usbmon` on Linux into `captures/`) covering `CheckInSD` password unlock, `ListFingers` (`0x04`), `EnrollFingerStep`/`Commit` (`0x07`/`0x08`), and `DeleteFinger` (`0x06`), and inspect with `anchuan-ctl parse-capture` to cross-validate exact response status bytes on live firmware.
+2. Validate `GetDiskInfoTable` (`0xFC 0x20`) and `GetModuleConfig` (`0xF8 0x0B`) internal byte-field semantics against live device dumps.
