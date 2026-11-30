@@ -1,15 +1,15 @@
-# Anchuan SCCII USB Key / Fingerprint PrivDisk (VID 0xABCD, PID 0x1000)
+# Anchuan / AisinoChip SCCII USB Key / Fingerprint PrivDisk family (VID 0xABCD, all PIDs)
 # Priority 70 ensures this file runs BEFORE systemd's 73-seat-late.rules so TAG+="uaccess" applies.
 # Install:
 #   sudo cp udev/70-anchuan-sccii.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 
-# Raw USB device node (for libusb / pyusb userspace prototyping)
-SUBSYSTEM=="usb", ATTR{idVendor}=="abcd", ATTR{idProduct}=="1000", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+# Raw USB device node (for libusb / pyusb cross-platform BOT transport)
+SUBSYSTEM=="usb", ATTR{idVendor}=="abcd", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 
-# SCSI Generic (/dev/sg*) nodes exposed by the 3 LUNs (Public Disk, PrivDisk, Virtual CD-ROM)
+# SCSI Generic (/dev/sg*) nodes exposed by the multi-LUN mass-storage device (Public Disk, PrivDisk, Virtual CD-ROM)
 # Needed for unprivileged SCSI Pass-Through (SG_IO) fingerprint & unlock commands
-SUBSYSTEM=="scsi_generic", ATTRS{idVendor}=="abcd", ATTRS{idProduct}=="1000", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="scsi_generic", ATTRS{idVendor}=="abcd", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 
 # HID fallback (if device re-enumerates or exposes a HID interface in another mode)
-KERNEL=="hidraw*", ATTRS{idVendor}=="abcd", ATTRS{idProduct}=="1000", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="abcd", MODE="0660", GROUP="plugdev", TAG+="uaccess"
