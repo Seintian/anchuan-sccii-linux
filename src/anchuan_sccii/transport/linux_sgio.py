@@ -70,8 +70,11 @@ _SgIoHdr = SgIoHdr
 class LinuxSgIoTransport:
     """SCSI Pass-Through transport using Linux SG_IO ioctl on /dev/sg* devices."""
 
-    def __init__(self, device_path: str) -> None:
+    def __init__(self, device_path: str, *, default_timeout_ms: int = DEFAULT_TIMEOUT_MS) -> None:
+        if default_timeout_ms < 0:
+            raise TransportError(f"Invalid default_timeout_ms: {default_timeout_ms} (must be >= 0).")
         self._device_path = device_path
+        self._default_timeout_ms = default_timeout_ms
         self._fd: int | None = None
 
     @property
@@ -124,7 +127,7 @@ class LinuxSgIoTransport:
         direction: DataDirection = DataDirection.NONE,
         data_out: bytes = b"",
         data_in_len: int = 0,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: int | None = None,
     ) -> ScsiResponse:
         if self._fd is None:
             raise TransportError(f"Transport for {self._device_path!r} is not open.")
@@ -132,8 +135,9 @@ class LinuxSgIoTransport:
             raise TransportError(f"Invalid CDB length: {len(cdb)} (must be 1..16).")
         if data_in_len < 0:
             raise TransportError(f"Invalid data_in_len: {data_in_len} (must be >= 0).")
-        if timeout_ms < 0:
-            raise TransportError(f"Invalid timeout_ms: {timeout_ms} (must be >= 0).")
+        effective_timeout = self._default_timeout_ms if timeout_ms is None else timeout_ms
+        if effective_timeout < 0:
+            raise TransportError(f"Invalid timeout_ms: {effective_timeout} (must be >= 0).")
 
         try:
             import fcntl
@@ -165,7 +169,7 @@ class LinuxSgIoTransport:
         hdr.dxferp = ctypes.addressof(data_buf) if data_buf is not None else 0
         hdr.cmdp = ctypes.addressof(cmd_buf)
         hdr.sbp = ctypes.addressof(sense_buf)
-        hdr.timeout = timeout_ms
+        hdr.timeout = effective_timeout
 
         try:
             fcntl.ioctl(self._fd, SG_IO, hdr)

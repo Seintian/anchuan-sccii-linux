@@ -48,8 +48,10 @@ class MockScsiTransport:
         lun: int = 1,
         ready: bool = True,
         verify_checkin_proof: bool = False,
+        default_timeout_ms: int = DEFAULT_TIMEOUT_MS,
     ) -> None:
         self._device_path = device_path
+        self._default_timeout_ms = default_timeout_ms
         self._vendor = vendor
         self._product = product
         self._revision = revision
@@ -109,7 +111,7 @@ class MockScsiTransport:
         direction: DataDirection = DataDirection.NONE,
         data_out: bytes = b"",
         data_in_len: int = 0,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: int | None = None,
     ) -> ScsiResponse:
         if not self._is_open:
             raise TransportError(f"Mock transport {self._device_path!r} is not open.")

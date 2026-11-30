@@ -80,7 +80,7 @@ class ScsiTransport(Protocol):
         direction: DataDirection = DataDirection.NONE,
         data_out: bytes = b"",
         data_in_len: int = 0,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: int | None = None,
     ) -> ScsiResponse:
         """Execute a single SCSI CDB and return the ScsiResponse."""
         ...

@@ -88,8 +88,11 @@ def _get_kernel32() -> ctypes.WinDLL:
 class WindowsSptdTransport:
     """SCSI Pass-Through transport using Windows IOCTL_SCSI_PASS_THROUGH_DIRECT."""
 
-    def __init__(self, device_path: str) -> None:
+    def __init__(self, device_path: str, *, default_timeout_ms: int = DEFAULT_TIMEOUT_MS) -> None:
+        if default_timeout_ms < 0:
+            raise TransportError(f"Invalid default_timeout_ms: {default_timeout_ms} (must be >= 0).")
         self._device_path = device_path
+        self._default_timeout_ms = default_timeout_ms
         self._handle: int | None = None
         self._kernel32: ctypes.WinDLL | None = None
 
@@ -151,7 +154,7 @@ class WindowsSptdTransport:
         direction: DataDirection = DataDirection.NONE,
         data_out: bytes = b"",
         data_in_len: int = 0,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: int | None = None,
     ) -> ScsiResponse:
         if self._handle is None:
             raise TransportError(f"Transport for {self._device_path!r} is not open.")
@@ -159,14 +162,15 @@ class WindowsSptdTransport:
             raise TransportError(f"Invalid CDB length: {len(cdb)} (must be 1..16).")
         if data_in_len < 0:
             raise TransportError(f"Invalid data_in_len: {data_in_len} (must be >= 0).")
-        if timeout_ms < 0:
-            raise TransportError(f"Invalid timeout_ms: {timeout_ms} (must be >= 0).")
+        effective_timeout = self._default_timeout_ms if timeout_ms is None else timeout_ms
+        if effective_timeout < 0:
+            raise TransportError(f"Invalid timeout_ms: {effective_timeout} (must be >= 0).")
 
         buf = _ScsiPassThroughDirectWithBuffers()
         buf.sptd.Length = ctypes.sizeof(_ScsiPassThroughDirect)
         buf.sptd.CdbLength = len(cdb)
         buf.sptd.SenseInfoLength = SENSE_BUF_LEN
-        buf.sptd.TimeOutValue = max(1, (timeout_ms + 999) // 1000)
+        buf.sptd.TimeOutValue = max(1, (effective_timeout + 999) // 1000)
         buf.sptd.SenseInfoOffset = _ScsiPassThroughDirectWithBuffers.SenseBuf.offset
 
         for i, b in enumerate(cdb):
