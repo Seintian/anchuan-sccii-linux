@@ -1,12 +1,12 @@
 # Linux Deployment & Operational Guide
 
-This guide describes the permanent, non-root Linux configuration and daily operational workflow for the **Anchuan SCCII USB Fingerprint Key / PrivDisk** (`VID 0xABCD`, `PID 0x1000`).
+This guide describes the permanent, non-root Linux configuration and daily operational workflow for **Aisino / Anchuan SCCII** USB Fingerprint Keys and PrivDisk devices (Vendor ID `0xABCD`, reference Product ID `0x1000`, and manufacturer-family PIDs). For cross-platform requirements (Windows `SPTD`, macOS/`libusb` `PyUsbBotTransport`) and design details, consult [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
 ## 1. Installation
 
-Install the package and development dependencies via [`uv`](https://docs.astral.sh/uv/):
+Install the package and dependencies via [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
 git clone https://github.com/Seintian/anchuan-sccii-linux.git
@@ -14,6 +14,8 @@ cd anchuan-sccii-linux
 uv sync --all-extras
 uv tool install --editable .
 ```
+
+To enable the optional cross-platform `libusb` Bulk-Only Transport fallback (`--transport usb` / `usb://<vid>:<pid>[:<lun>]`), ensure `libusb-1.0` is installed and synchronize the `usb` extra (`uv sync --extra usb`, included in `--all-extras`).
 
 ---
 
@@ -28,14 +30,14 @@ Execute the following one-time configuration to enable persistent, unprivileged 
 sudo modprobe sg
 echo sg | sudo tee /etc/modules-load.d/sg.conf
 
-# Install udev rules granting session-scoped access (TAG+="uaccess") and plugdev group permissions for VID 0xABCD, PID 0x1000
+# Install udev rules granting session-scoped access (TAG+="uaccess") and plugdev group permissions for all Aisino/Anchuan devices (VID 0xABCD, any PID)
 # Note: The 70- prefix ensures evaluation prior to systemd's 73-seat-late.rules so TAG+="uaccess" ACLs are applied.
 sudo cp udev/70-anchuan-sccii.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
-The provided rule file ([udev/70-anchuan-sccii.rules](../udev/70-anchuan-sccii.rules)) applies `MODE="0660"`, `GROUP="plugdev"`, and `TAG+="uaccess"` across three kernel subsystems:
+The provided rule file ([udev/70-anchuan-sccii.rules](../udev/70-anchuan-sccii.rules)) matches `idVendor=="abcd"` across all manufacturer PIDs and applies `MODE="0660"`, `GROUP="plugdev"`, and `TAG+="uaccess"` across three kernel subsystems:
 - `scsi_generic` (`/dev/sg*`): Primary unprivileged `SG_IO` transport for all three LUNs.
 - `usb`: Raw USB device node access for low-level diagnostics.
 - `hidraw*`: Fallback rule if the device enumerates a HID interface in an alternate firmware mode.
@@ -119,7 +121,7 @@ udisksctl unmount -b /dev/sdc1
 anchuan-ctl lock auto
 ```
 
-For the complete specification of all CLI subcommands and options, refer to [CLI_REFERENCE.md](CLI_REFERENCE.md).
+For the complete specification of all CLI subcommands, multi-device `--vid`/`--pid` filters, `--timeout`, `--transport`, and JSON schemas, refer to [CLI_REFERENCE.md](CLI_REFERENCE.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 

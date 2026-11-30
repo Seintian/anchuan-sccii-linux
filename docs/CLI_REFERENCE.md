@@ -1,6 +1,6 @@
 # `anchuan-ctl` — Comprehensive Command-Line Interface Reference
 
-This document provides the complete operational specification for the `anchuan-ctl` userspace utility (package `anchuan-sccii-linux`, version `0.2.0`). All subcommands, flags, default values, exit codes, and underlying SCSI Command Descriptor Block (CDB) exchanges are documented directly from [src/anchuan_sccii/cli.py](../src/anchuan_sccii/cli.py).
+This document provides the complete operational specification for the `anchuan-ctl` userspace utility (package `anchuan-sccii-linux`, version `0.2.0`). All subcommands, flags, default values, exit codes, and underlying SCSI Command Descriptor Block (CDB) exchanges are documented directly from [src/anchuan_sccii/cli.py](../src/anchuan_sccii/cli.py). For system architecture, design patterns, platform requirements, and hardware quirks, consult [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
@@ -15,15 +15,28 @@ anchuan-ctl [--version] <command> [arguments...]
 | `-h`, `--help` | Display usage information for the root utility or a specific subcommand and exit with status `0`. |
 | `--version` | Emit the installed `anchuan-ctl` version string and exit with status `0`. |
 
-### 1.1 Device Targeting Semantics
+### 1.1 Device Targeting, Multi-PID Matching & Transport Selection
 
-Subcommands that communicate with hardware accept a positional `device` operand:
+Subcommands that communicate with hardware accept a positional `device` operand alongside optional targeting and transport controls:
 
-- **`auto`** *(Linux)*: Invokes Linux `sysfs` auto-discovery (`discover_linux_devices`) to locate an attached Anchuan SCCII USB Key (`VID 0xABCD`, `PID 0x1000`) and automatically selects the control Logical Unit Number (LUN 2, virtual CD-ROM). Preference is given to its SCSI Generic character device (`/dev/sgX`); if the `sg` kernel module is absent, resolution falls back to the CD-ROM block node (`/dev/srX`).
-- **Explicit OS Path**:
-  - Linux: `/dev/sgX` (recommended for unprivileged vendor SCSI pass-through) or `/dev/srX` (requires `CAP_SYS_RAWIO`).
-  - Windows: `\\.\E:` (drive letter assigned to LUN 2) or `\\.\PHYSICALDRIVE<n>`.
+- **`auto`** *(Cross-Platform)*: Invokes the platform `DiscoveryStrategy` (`discover_devices`) to locate an attached Aisino / Anchuan USB Key matching `--vid` (default `abcd`) and optional `--pid` (default `None`, matching **any PID** under the manufacturer VID).
+  - **Linux (`LinuxSysfsDiscovery`)**: Selects the control Logical Unit Number (`LUN 2`, virtual CD-ROM), preferring `/dev/sgX` and falling back to `/dev/srX` if the `sg` kernel module is absent.
+  - **Windows (`WindowsDriveDiscovery`)**: Enumerates removable/CD-ROM logical drives via Win32 `GetLogicalDriveStringsW` / `GetDriveTypeW` and probes `INQUIRY` / `GetFirmwareVer`.
+  - **macOS / Universal USB (`PyUsbDiscovery`)**: When `--transport usb` is selected (or on macOS when `pyusb` is installed via `uv sync --extra usb`), enumerates matching USB devices and returns a `usb://<vid>:<pid>:<lun>` target.
+- **Explicit OS Path or USB URI**:
+  - Linux native: `/dev/sgX` (recommended for unprivileged vendor SCSI pass-through) or `/dev/srX` (requires `CAP_SYS_RAWIO`).
+  - Windows native: `\\.\E:` (drive letter assigned to LUN 2) or `\\.\PHYSICALDRIVE<n>`.
+  - Cross-platform `libusb` BOT URI: `usb://<vid>:<pid>[:<lun>]` (e.g., `usb://abcd:1000:2`, default LUN `2`; requires `uv sync --extra usb`).
 - **`--mock`**: Bypasses OS device nodes and instantiates the deterministic in-memory `MockScsiTransport` for offline testing and continuous integration.
+
+#### Shared Hardware Subcommand Options (`probe`, `finger`, `unlock`, `lock`)
+
+| Option | Kind / Default | Valid Values | Description |
+|---|---|---|---|
+| `--vid HEX` | `str` (`"abcd"`) | 4-digit hex USB Vendor ID (optional `0x` prefix) | Manufacturer Vendor ID filter used when resolving `auto` or running `discover`. |
+| `--pid HEX` | `str` (`None`) | 4-digit hex USB Product ID (optional `0x` prefix) | Optional Product ID filter. When omitted (`None`), matches **all PIDs** under `--vid` (manufacturer-wide matching via `AISINO_FAMILY_GENERIC`). |
+| `--transport MODE` | `str` (`"auto"`) | `auto` \| `native` \| `usb` | Transport backend selection: `auto` prefers OS native SCSI pass-through (`SG_IO` / `SPTD`) and falls back to `PyUsbBotTransport` where appropriate; `native` forces OS SCSI pass-through; `usb` forces `PyUsbBotTransport` (`libusb` via `pyusb`). |
+| `--timeout SECONDS` | `float` (`45.0`) | positive float `SECONDS > 0.0` | Per-command SCSI timeout in seconds (forwarded as `default_timeout_ms`; initial connect handshake uses a fast 5-second fail-fast timeout). |
 
 ### 1.2 Process Exit Codes
 
@@ -54,16 +67,19 @@ When the hardware rejects a command, `anchuan-ctl` reports the SCSI status byte 
 
 ## 2. Subcommand Reference
 
-### 2.1 `discover` — Linux `sysfs` Device & LUN Topology Discovery
+### 2.1 `discover` — Multi-Platform Device & LUN Topology Discovery
 
-Scans `/sys/class/scsi_device` and parent USB descriptors to enumerate all attached Anchuan SCCII USB Keys (`VID 0xABCD`, `PID 0x1000`), map their three SCSI LUNs (`public-disk`, `privdisk`, `cdrom-control`), verify whether the Linux `sg` kernel module is loaded, and report the SCSI host rescan path.
+Enumerates attached Aisino / Anchuan USB Keys matching `--vid` (default `0xABCD`) and optional `--pid` (default: wildcard across all PIDs of the manufacturer family) via the active `DiscoveryStrategy` (`LinuxSysfsDiscovery`, `WindowsDriveDiscovery`, or `PyUsbDiscovery`). On Linux, maps all three SCSI LUNs (`public-disk`, `privdisk`, `cdrom-control`), verifies whether the `sg` kernel module is loaded, and reports the SCSI host rescan path.
 
 ```text
-anchuan-ctl discover [--json]
+anchuan-ctl discover [--vid HEX] [--pid HEX] [--transport {auto,native,usb}] [--json]
 ```
 
 | Option | Type / Default | Description |
 |---|---|---|
+| `--vid HEX` | `str` (`"abcd"`) | USB Vendor ID to match (4-digit hex, optional `0x` prefix). |
+| `--pid HEX` | `str` (`None`) | Optional USB Product ID filter; omit to match all PIDs under `--vid`. |
+| `--transport MODE` | `str` (`"auto"`) | Discovery strategy preference (`auto`, `native`, or `usb` via `pyusb`). |
 | `--json` | flag (`false`) | Emit a JSON array of discovered `AnchuanDeviceInfo` records. |
 
 - **Underlying I/O:** Read-only `sysfs` traversal (zero SCSI commands issued; requires no elevated privileges).
@@ -77,12 +93,15 @@ anchuan-ctl discover [--json]
 Executes a strictly read-only diagnostic sequence against the target device to verify transport health, firmware identity, LUN index, hardware serial number, live capacitive sensor occupancy, and current authentication state.
 
 ```text
-anchuan-ctl probe <device|auto> [--mock] [--json]
+anchuan-ctl probe <device|auto>
+    [--vid HEX] [--pid HEX] [--transport {auto,native,usb}] [--timeout SECONDS]
+    [--mock] [--json]
 ```
 
 | Operand / Option | Kind / Default | Valid Values & Placeholder Semantics | Description |
 |---|---|---|---|
-| `<device\|auto>` | positional (required) | `auto` (Linux `sysfs` auto-discovery), `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, or any placeholder string when `--mock` is set | Target SCSI device node. On Linux, `auto` resolves to LUN 2's `/dev/sgX` node (falling back to `/dev/srX`). |
+| `<device\|auto>` | positional (required) | `auto`, `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, `usb://<vid>:<pid>[:<lun>]`, or placeholder with `--mock` | Target SCSI device node or USB BOT URI. |
+| `--vid`, `--pid`, `--transport`, `--timeout` | shared options | see §1.1 | Device discovery filter, transport backend, and SCSI command timeout (`45.0` s default). |
 | `--mock` | flag (`false`) | boolean switch | Execute against `MockScsiTransport`. |
 | `--json` | flag (`false`) | boolean switch | Emit structured JSON output. |
 
@@ -104,6 +123,7 @@ Provides full Linux userspace control over the integrated Match-on-Chip capaciti
 
 ```text
 anchuan-ctl finger <action> <device|auto>
+    [--vid HEX] [--pid HEX] [--transport {auto,native,usb}] [--timeout SECONDS]
     [--mock] [--json]
     [--poll] [--max-polls N] [--interval SECONDS]
     [--user-id HEX8] [--finger-id SLOT] [--role ROLE] [--name LABEL]
@@ -174,6 +194,7 @@ anchuan-ctl unlock <device|auto>
     [--method {checkin,password,finger}]
     [--password SECRET] [--admin]
     [--poll] [--max-polls N] [--interval SECONDS]
+    [--vid HEX] [--pid HEX] [--transport {auto,native,usb}] [--timeout SECONDS]
     [--mock] [--json]
 ```
 
@@ -204,7 +225,9 @@ anchuan-ctl unlock <device|auto>
 Terminates the active PrivDisk session in hardware by issuing `LogoutSD` (`0xFB 0x25`), returning `LUN 1` to its locked (`0 B`) state without physically unplugging the USB device.
 
 ```text
-anchuan-ctl lock <device|auto> [--mock] [--json]
+anchuan-ctl lock <device|auto>
+    [--vid HEX] [--pid HEX] [--transport {auto,native,usb}] [--timeout SECONDS]
+    [--mock] [--json]
 ```
 
 | Operand / Option | Kind / Default | Valid Values & Placeholder Semantics | Description |

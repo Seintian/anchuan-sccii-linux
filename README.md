@@ -15,9 +15,9 @@ This project provides an open-source, cross-platform userspace control plane and
 | **Static Protocol Recovery** | **Complete** (`0xF7`, `0xF8`, `0xFB`, `0xFC`) | Disassembly of `DEVICEIO.dll`, `CmdDll.dll`, `DiskImage.dll`, and `UserTool.exe` via REA (`rea-agents@6.10.1`), `pefile`, and `capstone` ([PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md)). |
 | **Biometric Subsystem (`0xF8`)** | **Complete** (all 19 sub-opcodes implemented) | Static recovery of all 18 `UserTool.exe` `ExecuteCmd_ext` call sites (`0x00413d40..0x00414d74`) plus `DiskImage.dll::PassThroughCMD` (`0xB0`); `DetectFinger` (`0x02`) and `VrfAuth` (`0xAA`) verified on live Linux hardware ([FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md)). |
 | **Cryptographic Auth (`CheckInSD`)** | **Complete** (`CalcTransKey` + FIPS 46-3 3DES-EDE-ECB) | Zero-dependency pure-Python implementation verified against NIST FIPS 46-3 known-answer vectors and `MockScsiTransport` proof checks. |
-| **Linux `SG_IO` Transport & `sysfs` Discovery** | **Verified on Live Hardware** | Verified unprivileged on Linux kernel 7.3 (`/dev/sg3`, `AisinoChip UDisk Ver0.3.9.5_8064_ofilm`, `0.2–0.4 ms` per SCSI command, `111 ms` end-to-end `probe auto`). Includes `EROFS` read-only fallback for `/dev/sr*` and actionable `EPERM` diagnostics. |
-| **Session Pipeline & Design Patterns** | **Production-Grade** | Linear **Type-State Pipeline** (`DisconnectedDevice` → `ConnectedDevice` → `AuthenticatedDevice` → `UnlockedPrivDisk`) with hardware idle auto-lock recovery (`SessionExpiredError`) and **Strategy Pattern** for both `ScsiTransport` and `AuthStrategy`. |
-| **Automated Quality Assurance** | **57 tests passing, 92%+ coverage** | Unit, integration, and E2E suites verified via `pytest`, `ruff check`, and `ruff format --check` in CI. |
+| **Cross-Platform Transport & Discovery** | **Linux, Windows, macOS (`pyusb`)** | Verified unprivileged on Linux kernel 7.3 (`/dev/sg3`, `AisinoChip UDisk Ver0.3.9.5_8064_ofilm`, `0.2–0.4 ms` per SCSI command, `~110 ms` end-to-end `probe auto`). Supports Linux `SG_IO`, Windows 32/64-bit `SPTD`, and cross-platform `PyUsbBotTransport` (`usb://<vid>:<pid>[:<lun>]`) with multi-PID manufacturer discovery (all PIDs under VID `0xABCD` or custom `--vid`/`--pid`). |
+| **Session Pipeline & Design Patterns** | **Production-Grade** | Linear **Type-State Pipeline** (`DisconnectedDevice` → `ConnectedDevice` → `AuthenticatedDevice` → `UnlockedPrivDisk`), **3-Axis Strategy Pattern** (`ScsiTransport`, `AuthStrategy`, `DiscoveryStrategy`), and **`DeviceProfileRegistry`** (`AISINO_SCCII_V1` + wildcard `AISINO_FAMILY_GENERIC`). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). |
+| **Automated Quality Assurance** | **Verified in CI (Python 3.11–3.13)** | Unit, integration, and E2E suites verified via `pytest --cov=anchuan_sccii`, `ruff check`, and `ruff format --check` in GitHub Actions. |
 
 ---
 
@@ -42,23 +42,25 @@ See [docs/PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md) for disassembly-verified CDB 
 ```text
 anchuan-sccii-linux/
 ├── src/anchuan_sccii/
-│   ├── transport/          # Strategy Pattern: ScsiTransport, LinuxSgIoTransport, WindowsSptdTransport, MockScsiTransport
+│   ├── transport/          # Strategy Pattern: ScsiTransport, LinuxSgIoTransport, WindowsSptdTransport, PyUsbBotTransport, MockScsiTransport
 │   ├── protocol/
 │   │   ├── cdb.py          # Typed SCSI CDB builders, response parsers, and CalcTransKey (SHA-256)
-│   │   ├── crypto.py       # Pure-Python FIPS 46-3 DES / 3DES-EDE-ECB & CheckInSD proof builder
+│   │   ├── crypto.py       # Pure-Python FIPS 46-3 DES / 3DES-EDE-ECB (LE & BE word endianness) & CheckInSD proof builder
 │   │   ├── auth.py         # Strategy Pattern: CheckInSdAuthStrategy, DirectPasswordAuthStrategy, BiometricAuthStrategy
 │   │   ├── biometric.py    # Complete 19-opcode 0xF8 ExecuteCmd_ext biometric protocol layer
 │   │   ├── cos.py          # Two-phase 0xF7 COS APDU and 0xF8 vendor command tunnels
 │   │   └── pcap_parser.py  # USBPcap / BOT CBW-CSW SCSI transaction decoder
-│   ├── discovery.py        # Linux sysfs multi-LUN device discovery and 'auto' target resolution
-│   ├── session.py          # Linear Type-State session pipeline with idle auto-lock handling
+│   ├── profiles.py         # DeviceProfileRegistry (AISINO_SCCII_V1, AISINO_FAMILY_GENERIC) & DeviceCapabilities
+│   ├── discovery.py        # Strategy Pattern: LinuxSysfsDiscovery, WindowsDriveDiscovery, PyUsbDiscovery (multi-PID)
+│   ├── session.py          # Linear Type-State session pipeline with fast 5s handshake & idle auto-lock handling
 │   ├── exceptions.py       # Domain exception hierarchy (Transport, Protocol, Auth, State, SessionExpired)
 │   └── cli.py              # `anchuan-ctl` CLI entrypoint
 ├── tests/
-│   ├── unit/               # CDB, FIPS 46-3 crypto, auth strategies, biometric, COS, sysfs discovery, SG_IO, session states
+│   ├── unit/               # CDB, FIPS 46-3 crypto, auth strategies, biometric, COS, discovery, transports, profiles, session states
 │   ├── integration/        # Full session lifecycle & synthetic .pcapng decoding
 │   └── e2e/                # Complete `anchuan-ctl` CLI invocations
 ├── docs/
+│   ├── ARCHITECTURE.md     # Formal architecture, design patterns, platform matrix, hardware quirks & resilience model
 │   ├── CLI_REFERENCE.md    # Exhaustive specification of all `anchuan-ctl` commands, flags, and JSON schemas
 │   ├── LINUX_QUICKSTART.md # Persistent Linux deployment guide (`sg` module, `udev`, userspace mounting)
 │   ├── PROTOCOL_SPEC.md    # Disassembly-verified SCSI protocol specification
@@ -80,11 +82,11 @@ All functionality is exposed through the `anchuan-ctl` CLI. Refer to **[docs/CLI
 
 | Command | Summary |
 |---|---|
-| `anchuan-ctl discover [--json]` | Scans Linux `sysfs` for attached Anchuan SCCII keys, maps all three LUNs, verifies `sg` driver availability, and identifies the control device. |
-| `anchuan-ctl probe <device\|auto> [--mock] [--json]` | Executes a read-only hardware probe (`INQUIRY`, firmware version, LUN, serial number, sensor occupancy, and auth status). |
-| `anchuan-ctl finger <action> <device\|auto> [...]` | Controls the biometric subsystem: `detect`, `auth-status`, `verify`, `list`, `enroll-state`, `info`, `enroll` (6-press workflow), and `delete`. |
-| `anchuan-ctl unlock <device\|auto> [--method checkin\|password\|finger] [--json] [...]` | Authenticates via `CheckInSD` (3DES challenge-response), direct password (`--admin` supported), or fingerprint polling, then unlocks PrivDisk (`0xFB 0x42`). |
-| `anchuan-ctl lock <device\|auto> [--mock] [--json]` | Issues `LogoutSD` (`0xFB 0x25`) to immediately lock PrivDisk back to `0 B`. |
+| `anchuan-ctl discover [--vid HEX] [--pid HEX] [--transport auto\|native\|usb] [--json]` | Enumerates attached Aisino / Anchuan USB keys across all PIDs under VID `0xABCD` (or custom `--vid`/`--pid`), maps LUNs, verifies `sg` driver availability, and identifies the control device. |
+| `anchuan-ctl probe <device\|auto> [--vid HEX] [--pid HEX] [--transport auto\|native\|usb] [--timeout SEC] [--mock] [--json]` | Executes a read-only hardware probe (`INQUIRY`, firmware version, LUN, serial number, sensor occupancy, and auth status). |
+| `anchuan-ctl finger <action> <device\|auto> [...]` | Controls the biometric subsystem: `detect`, `auth-status`, `verify`, `list`, `enroll-state`, `info`, `enroll` (6-press workflow), and `delete`. Supports `--vid`, `--pid`, `--transport`, and `--timeout`. |
+| `anchuan-ctl unlock <device\|auto> [--method checkin\|password\|finger] [--timeout SEC] [--json] [...]` | Authenticates via `CheckInSD` (3DES challenge-response), direct password (`--admin` supported), or fingerprint polling, then unlocks PrivDisk (`0xFB 0x42`). |
+| `anchuan-ctl lock <device\|auto> [--timeout SEC] [--mock] [--json]` | Issues `LogoutSD` (`0xFB 0x25`) to immediately lock PrivDisk back to `0 B`. |
 | `anchuan-ctl parse-capture <file.pcapng> [--all] [--json]` | Decodes USB Mass Storage BOT CBW/CSW transactions from USBPcap captures, highlighting vendor SCSI opcodes by default. |
 | `anchuan-ctl spec [--json]` | Prints the recovered hardware profile and vendor SCSI opcode summary. |
 
@@ -95,8 +97,10 @@ All functionality is exposed through the `anchuan-ctl` CLI. Refer to **[docs/CLI
 Requires Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-# Synchronize development environment
+# Synchronize core + development dependencies (or add `--extra usb` for macOS/libusb BOT fallback)
 uv sync --all-extras
+# Minimal install with optional pyusb BOT transport only:
+# uv sync --extra usb
 
 # Install `anchuan-ctl` globally in editable mode
 uv tool install --editable .
@@ -107,7 +111,7 @@ uv run ruff check .
 uv run pytest -v --cov=anchuan_sccii
 ```
 
-For permanent non-root Linux setup (`modprobe sg`, `/etc/modules-load.d/sg.conf`, `udev` rules, and `udisksctl` mounting), consult **[docs/LINUX_QUICKSTART.md](docs/LINUX_QUICKSTART.md)**.
+For permanent non-root Linux setup (`modprobe sg`, `/etc/modules-load.d/sg.conf`, `udev/70-anchuan-sccii.rules`, and `udisksctl` mounting), consult **[docs/LINUX_QUICKSTART.md](docs/LINUX_QUICKSTART.md)**. For the full design, platform support matrix, and hardware quirk analysis, consult **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ---
 
