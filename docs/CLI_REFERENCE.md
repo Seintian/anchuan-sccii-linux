@@ -25,13 +25,30 @@ Subcommands that communicate with hardware accept a positional `device` operand:
   - Windows: `\\.\E:` (drive letter assigned to LUN 2) or `\\.\PHYSICALDRIVE<n>`.
 - **`--mock`**: Bypasses OS device nodes and instantiates the deterministic in-memory `MockScsiTransport` for offline testing and continuous integration.
 
-### 1.2 Exit Codes
+### 1.2 Process Exit Codes
 
 | Exit Code | Semantics |
 |---:|---|
 | `0` | Operation completed successfully (e.g., probe succeeded, device discovered, fingerprint matched, or PrivDisk unlocked/locked). |
-| `1` | Domain error (`AnchuanError`, including transport, authentication, protocol, or state-transition failures), missing target device/file, poll timeout (`finger detect --poll` or `finger enroll --poll`), or negative verification result (`VerifyFinger` non-match, `DeleteFinger`/`Enroll` failure, or empty `discover`). |
+| `1` | Domain error (`AnchuanError`: transport, authentication, protocol, or state-transition failure), OS I/O error (`OSError`), unexpected internal error, missing target device/file, poll timeout (`finger detect --poll` or `finger enroll --poll`), or negative verification result (`VerifyFinger` non-match, `DeleteFinger`/`Enroll` failure, or empty `discover`). |
 | `2` | Command-line argument parsing error (`argparse`). |
+| `130` | Interrupted by user (`KeyboardInterrupt` / `SIGINT`). |
+
+### 1.3 SCSI Status Bytes, Vendor Sense Codes & Biometric Return Codes
+
+When the hardware rejects a command, `anchuan-ctl` reports the SCSI status byte (`status=0xXX`) and the 24-bit packed sense code (`sense=0xKKAAQQ` = `(SenseKey << 16) | (ASC << 8) | ASCQ`, matching `DEVICEIO.dll::sub_13a0`):
+
+| Code | Layer | Interpretation & Diagnostic Meaning |
+|---|---|---|
+| `status=0x00`, `sense=0x000000` | SCSI | **GOOD** — Command succeeded with no error condition. |
+| `status=0x02`, `sense=0x090100` | Anchuan Vendor (`SenseKey=0x09`, `ASC=0x01`) | **Credential Rejected / Command Unsupported on LUN** *(observed on live hardware)*: On `CheckInSD` (`0xFB 0x22`) or `VerifyPassword` (`0xFB 0x21`), indicates an **incorrect password or invalid cryptographic proof**. On `GetSDState` (`0xFB 0x44`) issued to LUN 2, indicates the query is unsupported on that LUN (handled gracefully as `SDState : UNSUPPORTED` by `probe`). |
+| `status=0x02`, `sense=0x090200` | Anchuan Vendor (`SenseKey=0x09`, `ASC=0x02`) | **Invalid State Transition / Already Unlocked** *(observed on live hardware)*: Returned if `UnlockDisk` (`0xFB 0x42`) is sent when PrivDisk is already unlocked (e.g., after `CheckInSD(flag=0)` already unlocked LUN 1 in a single step). |
+| `status=0x02`, `sense=0x023A00` | Standard SCSI (`NOT READY`) | **Medium Not Present** — Target LUN media is not ready or PrivDisk is hardware-locked (`0 B`). |
+| `status=0x02`, `sense=0x052000` / `0x052400` / `0x052600` | Standard SCSI (`ILLEGAL REQUEST`) | **Invalid Opcode / Invalid CDB Field / Invalid Parameter List** — Malformed CDB or payload length (e.g., non-512-byte-aligned buffer). |
+| `0xF8` body `status=0x00` | Biometric Tunnel (`ExecuteCmd_ext`) | **Success / Verified / Match** — Biometric subcommand succeeded (`VrfAuth` reports `VERIFIED`; `VerifyFinger` matched an enrolled template). |
+| `0xF8` body `status != 0x00` | Biometric Tunnel (`ExecuteCmd_ext`) | **Locked / Non-Match / Sensor Error** — Biometric subcommand did not succeed (e.g., `VrfAuth` reports `LOCKED`; `VerifyFinger` did not match any enrolled finger). |
+
+> **Interpreting Password Unlock Failures:** During `anchuan-ctl unlock auto --method checkin`, an error of the form `Device rejected CheckInSD credentials: CheckInSD failed (status=0x02, sense=0x090100)` unambiguously indicates that the token rejected the supplied password. By contrast, a transport error (`EPERM` / `EROFS` / `DeviceDisconnectedError`) indicates a host-side permission or USB connection issue rather than a wrong password.
 
 ---
 

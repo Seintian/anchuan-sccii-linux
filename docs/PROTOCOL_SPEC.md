@@ -154,8 +154,11 @@ Recovered from `UserTool.exe` (`0x00406fb0..0x00407076`) and `DiskImage.dll` (`C
    - Output: `trans_key[0:32]`.
 4. **Encrypt Proof Block (`des_crypt(buf, buf, key_24, blocks=4, encrypt=1, mode=2)`)**:
    - `mode = 2` is 3-key **3DES-EDE-ECB** (`K1 = trans_key[8:16]`, `K2 = trans_key[16:24]`, `K3 = trans_key[24:32]`).
+   - **Endianness Quirk (`0x10001000` / `0x10001620`)**: `DiskImage.dll::des_crypt` casts each 8-byte key and 8-byte data block directly to x86 little-endian `uint32_t[2]` before indexing bits MSB-first (`0x80000000 >> (bit - 1)`), equivalent to byte-swapping every 4-byte word before and after standard FIPS 46-3 3DES-EDE-ECB.
    - Encrypts `trans_key[0:32]` (4 blocks of 8 bytes) in-place into `buf_512[0:32]` (leaving `buf_512[32:512]` from `GetDataKey`).
-5. **Submit Credential**: `CheckInSD(hDev, buf_512, sectors=1, flag=1)` (`FB 22 00 00 00 00 00 ...`, 512 B OUT).
+5. **Submit Credential**:
+   - User login (`UserTool.exe` `0x0040b53b`): `CheckInSD(hDev, buf_512, sectors=1, flag=0)` (`FB 22 00 00 00 00 01 ...`, 512 B OUT) — **verified on live hardware to authenticate and unlock PrivDisk (`LUN 1`) in a single step** (a wrong password returns `status=0x02, sense=0x090100`; issuing a redundant `UnlockDisk` afterward returns `sense=0x090200`).
+   - Default-password check (`UserTool.exe` `0x0040706b`): `CheckInSD(hDev, buf_512, sectors=1, flag=1)` (`FB 22 00 00 00 00 00 ...`, 512 B OUT).
    - Note: `VerifyPassword` (`FB 21`), `VerifyAdminPassword` (`FB 40`), `SetPassword` (`FB 23`), and `CheckInSD` (`FB 22`) all compute transfer length as `(uint16_t)sectorCount << 9` (`sectorCount * 512` bytes).
 
 ### 5.2 Verification Method & Secure Disk State
