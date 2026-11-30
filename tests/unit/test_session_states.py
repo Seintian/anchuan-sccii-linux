@@ -152,3 +152,40 @@ def test_session_disconnect_fd_leak_safety_and_context_managers() -> None:
         unl_cm.enable_hidden_disk()
         assert t_cm3.hidden_disk_enabled is True
     assert t_cm3.is_open is False
+
+
+def test_session_fast_handshake_timeout() -> None:
+    from anchuan_sccii.session import DEFAULT_HANDSHAKE_TIMEOUT_MS
+    from anchuan_sccii.transport.base import DataDirection, ScsiResponse
+
+    seen_timeouts: list[int | None] = []
+
+    class _TimeoutSpyTransport(MockScsiTransport):
+        def execute(
+            self,
+            cdb: bytes,
+            direction: DataDirection = DataDirection.NONE,
+            data_out: bytes = b"",
+            data_in_len: int = 0,
+            timeout_ms: int | None = None,
+        ) -> ScsiResponse:
+            seen_timeouts.append(timeout_ms)
+            return super().execute(
+                cdb,
+                direction=direction,
+                data_out=data_out,
+                data_in_len=data_in_len,
+                timeout_ms=timeout_ms,
+            )
+
+    assert DEFAULT_HANDSHAKE_TIMEOUT_MS == 5_000
+    t = _TimeoutSpyTransport()
+    with DisconnectedDevice().connect(t) as conn:
+        assert seen_timeouts == [5_000, 5_000]
+        conn.get_firmware_version()
+        assert seen_timeouts[-1] is None
+
+    seen_timeouts.clear()
+    t2 = _TimeoutSpyTransport()
+    with DisconnectedDevice().connect(t2, handshake_timeout_ms=1_250):
+        assert seen_timeouts == [1_250, 1_250]

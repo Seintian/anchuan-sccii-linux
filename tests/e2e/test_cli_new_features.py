@@ -21,6 +21,7 @@ def test_cli_discover_found_and_empty(monkeypatch: pytest.MonkeyPatch, capsys: p
         sg_module_loaded=False,
     )
     monkeypatch.setattr(cli, "discover_linux_devices", lambda: [sample])
+    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: [sample])
     assert cli.main(["discover"]) == 0
     out = capsys.readouterr().out
     assert "USB 1-4" in out
@@ -31,12 +32,28 @@ def test_cli_discover_found_and_empty(monkeypatch: pytest.MonkeyPatch, capsys: p
     assert payload[0]["control_device"] == "/dev/sr0"
 
     monkeypatch.setattr(cli, "discover_linux_devices", lambda: [])
+    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: [])
     assert cli.main(["discover"]) == 1
     assert "No Anchuan SCCII USB Key" in capsys.readouterr().out
 
+    # Cross-platform discover on Windows / macOS uses discover_devices()
     monkeypatch.setattr(cli.platform, "system", lambda: "Windows")
     assert cli.main(["discover"]) == 1
-    assert "only supported on Linux" in capsys.readouterr().out
+    assert "No Anchuan SCCII USB Key" in capsys.readouterr().out
+
+    win_sample = AnchuanDeviceInfo(
+        usb_bus_id="win-E",
+        vid="abcd",
+        pid="2001",
+        scsi_host="win-E",
+        luns=(ScsiLunInfo("win:E:0:2", "win-E", 2, 5, "cdrom-control", "USB", "Flash Drive", r"\\.\E:", None),),
+        sg_module_loaded=True,
+    )
+    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: [win_sample])
+    assert cli.main(["discover", "--vid", "0xabcd", "--pid", "2001", "--transport", "usb", "--json"]) == 0
+    win_payload = json.loads(capsys.readouterr().out)
+    assert win_payload[0]["pid"] == "0x2001"
+    assert win_payload[0]["control_device"] == r"\\.\E:"
 
 
 def test_cli_unlock_all_methods_mock(capsys: pytest.CaptureFixture[str]) -> None:
@@ -113,6 +130,7 @@ def test_cli_validation_and_top_level_error_handling(
     assert "max-polls" in capsys.readouterr().err.lower()
 
     # Top-level KeyboardInterrupt (130), OSError (1), unexpected RuntimeError (1)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
     monkeypatch.setattr(cli, "discover_linux_devices", lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
     assert cli.main(["discover"]) == 130
     assert "interrupted" in capsys.readouterr().err.lower()
@@ -124,6 +142,23 @@ def test_cli_validation_and_top_level_error_handling(
     monkeypatch.setattr(cli, "discover_linux_devices", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     assert cli.main(["discover"]) == 1
     assert "Unexpected error: boom" in capsys.readouterr().err
+
+    # --vid, --pid, --timeout, --transport validation
+    assert cli.main(["discover", "--vid", "ZZZZ"]) == 1
+    assert "--vid" in capsys.readouterr().err
+
+    assert cli.main(["discover", "--pid", "10000"]) == 1
+    assert "--pid" in capsys.readouterr().err
+
+    assert cli.main(["probe", "/dev/sg2", "--mock", "--timeout", "0"]) == 1
+    assert "--timeout" in capsys.readouterr().err
+
+    assert cli.main(["probe", "/dev/sg2", "--mock", "--timeout", "-2.5"]) == 1
+    assert "--timeout" in capsys.readouterr().err
+
+    assert cli.main(["probe", "/dev/sg2", "--mock", "--timeout", "5.0", "--transport", "native", "--json"]) == 0
+    probe_json = json.loads(capsys.readouterr().out)
+    assert probe_json["vendor"] == "ANCHUAN"
 
 
 def test_cli_unlock_lock_json_and_failure_paths(

@@ -169,6 +169,68 @@ def test_discovery_dataclass_and_non_linux(monkeypatch: pytest.MonkeyPatch) -> N
     assert discover_linux_devices() == []
 
 
+def test_multi_pid_wildcard_windows_and_pyusb_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import platform
+    import sys
+    import types
+
+    from anchuan_sccii import discovery
+    from anchuan_sccii.discovery import PyUsbDiscovery, WindowsDriveDiscovery, discover_devices
+    from anchuan_sccii.transport.mock import MockScsiTransport
+
+    # 1. Multi-PID wildcard (pid=None matches e.g. PID 0x2001 under VID 0xABCD)
+    sysfs = _build_fake_sysfs(tmp_path, with_sg=True)
+    usb_dev = sysfs / "devices" / "pci0" / "usb1" / "1-4"
+    (usb_dev / "idProduct").write_text("2001\n", encoding="utf-8")
+
+    wildcard_found = discover_devices(sysfs_root=sysfs, vid="abcd", pid=None)
+    assert len(wildcard_found) == 1
+    assert wildcard_found[0].pid == "2001"
+    assert discover_devices(sysfs_root=sysfs, vid="abcd", pid="1000") == []
+    assert resolve_control_device("auto", sysfs_root=sysfs, vid="abcd", pid=None) == "/dev/sg2"
+
+    # 2. Mocked PyUsbDiscovery
+    fake_usb_dev = types.SimpleNamespace(idVendor=0xABCD, idProduct=0x2001, bus=1, address=9)
+    fake_usb_core = types.SimpleNamespace(find=lambda **_kw: [fake_usb_dev])
+    fake_usb_pkg = types.ModuleType("usb")
+    fake_usb_pkg.core = fake_usb_core  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "usb", fake_usb_pkg)
+    monkeypatch.setitem(sys.modules, "usb.core", fake_usb_core)
+
+    pyusb_found = discover_devices(vid="abcd", pid=None, transport_mode="usb")
+    assert len(pyusb_found) == 1
+    assert pyusb_found[0].pid == "2001"
+    assert pyusb_found[0].control_device == "usb://abcd:2001:2"
+    assert pyusb_found[0].needs_sg_module is False
+    assert PyUsbDiscovery().name == "pyusb"
+
+    # 3. Mocked WindowsDriveDiscovery
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(discovery, "_enumerate_windows_removable_drives", lambda: [("E", discovery.DRIVE_CDROM)])
+    monkeypatch.setattr(
+        discovery,
+        "WindowsSptdTransport",
+        lambda dev_path, default_timeout_ms=2000: MockScsiTransport(
+            device_path=dev_path,
+            vendor="ANCHUAN",
+            product="SCCII USB Key",
+            firmware_version="AisinoChip UDisk Ver0.3",
+            default_timeout_ms=default_timeout_ms,
+        ),
+    )
+    win_found = WindowsDriveDiscovery().discover(vid="abcd", pid=None)
+    assert len(win_found) == 1
+    assert win_found[0].control_device == r"\\.\E:"
+    assert win_found[0].needs_sg_module is False
+    assert WindowsDriveDiscovery().name == "windows-drive"
+
+    # 4. macOS fallback message when no device found
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(discovery, "PyUsbDiscovery", lambda: types.SimpleNamespace(discover=lambda **_kw: []))
+    with pytest.raises(TransportError, match="pyusb"):
+        resolve_control_device("auto")
+
+
 @_SKIP_WIN_SYSFS
 def test_discovery_sysfs_malformed_and_dangling(tmp_path: Path) -> None:
     # Malformed SCSI IDs, dangling symlink, non-integer type, and /sys/class/scsi_generic built-in sg
