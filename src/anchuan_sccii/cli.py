@@ -8,17 +8,17 @@ import json
 import platform
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from anchuan_sccii import __version__
 from anchuan_sccii.discovery import (
     ANCHUAN_VID,
     discover_devices,
-    discover_linux_devices,
     resolve_control_device,
 )
 from anchuan_sccii.exceptions import AnchuanError, ProtocolError, ScsiCommandError
+from anchuan_sccii.profiles import DEFAULT_REGISTRY
 from anchuan_sccii.protocol.auth import (
     AuthStrategy,
     BiometricAuthStrategy,
@@ -34,12 +34,13 @@ from anchuan_sccii.protocol.biometric import (
     get_module_config,
     get_module_info,
     list_fingers,
+    update_finger_info,
     verify_auth_status,
     verify_finger,
 )
-from anchuan_sccii.protocol.cdb import build_logout_sd
+from anchuan_sccii.protocol.cdb import build_logout_sd, build_set_password, execute_scsi_command
 from anchuan_sccii.protocol.pcap_parser import parse_usbpcap_file
-from anchuan_sccii.session import DisconnectedDevice
+from anchuan_sccii.session import DEFAULT_HANDSHAKE_TIMEOUT_MS, ConnectedDevice, DisconnectedDevice
 from anchuan_sccii.transport import DEFAULT_TIMEOUT_MS, MockScsiTransport, ScsiTransport, create_platform_transport
 
 PROTOCOL_SPEC_SUMMARY = {
@@ -97,7 +98,26 @@ def _parse_usb_hex_id(value: str, *, flag_name: str) -> str:
 def _parse_timeout_ms(timeout_s: float) -> int:
     if timeout_s <= 0:
         raise ProtocolError(f"--timeout must be > 0 seconds, got {timeout_s}.")
-    return max(1, int(round(timeout_s * 1000)))
+    return max(1, round(timeout_s * 1000))
+
+
+def _read_secret(*, from_stdin: bool, prompt: str, confirm: bool = False) -> bytes:
+    """Read a password securely from stdin (CWE-214 safe) or interactive hidden prompt."""
+    if from_stdin:
+        line = sys.stdin.readline()
+        secret = line.rstrip("\r\n")
+        if not secret:
+            raise ProtocolError("Password read from stdin must not be empty.")
+        return secret.encode("utf-8")
+
+    secret = getpass.getpass(prompt)
+    if not secret:
+        raise ProtocolError("Password must not be empty.")
+    if confirm:
+        confirmed = getpass.getpass("Confirm password: ")
+        if secret != confirmed:
+            raise ProtocolError("Passwords do not match.")
+    return secret.encode("utf-8")
 
 
 def _open_transport(
@@ -133,13 +153,12 @@ def _validate_poll_args(args: argparse.Namespace) -> None:
         raise ProtocolError(f"--interval must be >= 0, got {args.interval}.")
 
 
-def _open_transport_from_args(args: argparse.Namespace) -> ScsiTransport:
+def _open_transport_from_args(args: argparse.Namespace) -> tuple[ScsiTransport, int]:
     vid = _parse_usb_hex_id(args.vid, flag_name="--vid")
     pid = _parse_usb_hex_id(args.pid, flag_name="--pid") if args.pid is not None else None
     timeout_ms = _parse_timeout_ms(args.timeout)
-    if vid == ANCHUAN_VID and pid is None and timeout_ms == DEFAULT_TIMEOUT_MS and args.transport == "auto":
-        return _open_transport(args.device, mock=args.mock)
-    return _open_transport(
+    handshake_ms = min(DEFAULT_HANDSHAKE_TIMEOUT_MS, timeout_ms)
+    transport = _open_transport(
         args.device,
         mock=args.mock,
         vid=vid,
@@ -147,15 +166,18 @@ def _open_transport_from_args(args: argparse.Namespace) -> ScsiTransport:
         timeout_ms=timeout_ms,
         transport_mode=args.transport,
     )
+    return (transport, handshake_ms)
+
+
+def _connect_from_args(args: argparse.Namespace) -> ConnectedDevice:
+    transport, handshake_ms = _open_transport_from_args(args)
+    return DisconnectedDevice().connect(transport, handshake_timeout_ms=handshake_ms)
 
 
 def _cmd_discover(args: argparse.Namespace) -> int:
     vid = _parse_usb_hex_id(args.vid, flag_name="--vid")
     pid = _parse_usb_hex_id(args.pid, flag_name="--pid") if args.pid is not None else None
-    if args.transport == "auto" and vid == ANCHUAN_VID and pid is None and platform.system() == "Linux":
-        devices = discover_linux_devices()
-    else:
-        devices = discover_devices(vid=vid, pid=pid, transport_mode=args.transport)
+    devices = discover_devices(vid=vid, pid=pid, transport_mode=args.transport)
     if args.json:
         print(json.dumps([d.to_dict() for d in devices], indent=2))
         return 0 if devices else 1
@@ -167,7 +189,8 @@ def _cmd_discover(args: argparse.Namespace) -> int:
 
     for idx, dev in enumerate(devices, start=1):
         print(f"Device #{idx}: USB {dev.usb_bus_id} (VID 0x{dev.vid.upper()}, PID 0x{dev.pid.upper()})")
-        print(f"  SCSI Host      : {dev.scsi_host} (rescan: {dev.rescan_path})")
+        rescan_desc = f" (rescan: {dev.rescan_path})" if dev.rescan_path else ""
+        print(f"  SCSI Host      : {dev.scsi_host}{rescan_desc}")
         print(f"  SG Driver      : {'LOADED' if dev.sg_module_loaded else 'NOT LOADED'}")
         print(f"  Control Device : {dev.control_device or 'N/A'}")
         for lun in dev.luns:
@@ -187,10 +210,16 @@ def _cmd_discover(args: argparse.Namespace) -> int:
 
 
 def _cmd_probe(args: argparse.Namespace) -> int:
-    transport = _open_transport_from_args(args)
-    connected = DisconnectedDevice().connect(transport)
+    connected = _connect_from_args(args)
+    transport = connected.transport
     try:
         fw = connected.get_firmware_version()
+        profile = DEFAULT_REGISTRY.match(
+            vid=int(_parse_usb_hex_id(args.vid, flag_name="--vid"), 16),
+            pid=int(_parse_usb_hex_id(args.pid, flag_name="--pid"), 16) if args.pid is not None else None,
+            firmware=fw.version,
+            inquiry_vendor=connected.inquiry.vendor,
+        )
         lun = connected.get_disk_lun()
         sd_state_hex: str | None = None
         privdisk_unlocked: bool | None = None
@@ -208,6 +237,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         vrf = verify_auth_status(transport)
         result = {
             "device": transport.device_path,
+            "profile": profile.profile_id,
             "vendor": connected.inquiry.vendor,
             "product": connected.inquiry.product,
             "revision": connected.inquiry.revision,
@@ -229,6 +259,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2))
     else:
         print(f"Device    : {result['device']}")
+        print(f"Profile   : {result['profile']}")
         print(f"INQUIRY   : {result['vendor']} / {result['product']} (Rev {result['revision']}, PDT {result['pdt']})")
         print(f"Firmware  : {result['firmware_version']}")
         print(f"LUN       : {result['lun']}")
@@ -242,206 +273,234 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_finger(args: argparse.Namespace) -> int:
-    _validate_poll_args(args)
-    uid = _parse_user_id(args.user_id) if args.action in ("delete", "enroll") else b""
+def _finger_auth_status(transport: ScsiTransport, args: argparse.Namespace, _uid: bytes) -> int:
+    vrf = verify_auth_status(transport)
+    if args.json:
+        print(json.dumps({"auth_verified": vrf.ok, "status": f"0x{vrf.status:02x}"}, indent=2))
+    else:
+        print(f"VrfAuth: {'VERIFIED' if vrf.ok else 'LOCKED'} (0x{vrf.status:02x})")
+    return 0
 
-    transport = _open_transport_from_args(args)
-    connected = DisconnectedDevice().connect(transport)
-    try:
-        if args.action == "auth-status":
-            vrf = verify_auth_status(transport)
-            if args.json:
-                print(json.dumps({"auth_verified": vrf.ok, "status": f"0x{vrf.status:02x}"}, indent=2))
-            else:
-                print(f"VrfAuth: {'VERIFIED' if vrf.ok else 'LOCKED'} (0x{vrf.status:02x})")
-            return 0
 
-        if args.action == "enroll-state":
-            state = get_enroll_state(transport)
-            if args.json:
-                print(
-                    json.dumps(
-                        {
-                            "has_enrolled_fingers": state.has_enrolled_fingers,
-                            "flag": f"0x{state.raw_flag:02x}",
-                            "status": f"0x{state.status:02x}",
-                        },
-                        indent=2,
-                    )
-                )
-            else:
-                print(
-                    f"EnrollState: {'ENROLLED' if state.has_enrolled_fingers else 'NONE'} "
-                    f"(flag=0x{state.raw_flag:02x}, status=0x{state.status:02x})"
-                )
-            return 0
+def _finger_enroll_state(transport: ScsiTransport, args: argparse.Namespace, _uid: bytes) -> int:
+    state = get_enroll_state(transport)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "has_enrolled_fingers": state.has_enrolled_fingers,
+                    "flag": f"0x{state.raw_flag:02x}",
+                    "status": f"0x{state.status:02x}",
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(
+            f"EnrollState: {'ENROLLED' if state.has_enrolled_fingers else 'NONE'} "
+            f"(flag=0x{state.raw_flag:02x}, status=0x{state.status:02x})"
+        )
+    return 0
 
-        if args.action == "list":
-            records = list_fingers(transport)
-            if args.json:
-                print(
-                    json.dumps(
-                        [{"finger_id": r.finger_id, "role": r.role, "name": r.name} for r in records],
-                        indent=2,
-                    )
-                )
-            else:
-                if not records:
-                    print("No enrolled fingerprints.")
-                for r in records:
-                    print(f"  slot={r.finger_id} role=0x{r.role:02x} name={r.name!r}")
-            return 0
 
-        if args.action == "verify":
-            res = verify_finger(transport)
-            if args.json:
-                print(
-                    json.dumps(
-                        {
-                            "matched": res.matched,
-                            "user_id_hex": res.user_id.hex(),
-                            "status": f"0x{res.status:02x}",
-                        },
-                        indent=2,
-                    )
-                )
-            else:
-                print(
-                    f"VerifyFinger: {'MATCH' if res.matched else 'NO_MATCH'} "
-                    f"(user_id={res.user_id.hex()}, status=0x{res.status:02x})"
-                )
-            return 0 if res.matched else 1
+def _finger_list(transport: ScsiTransport, args: argparse.Namespace, _uid: bytes) -> int:
+    records = list_fingers(transport)
+    if args.json:
+        print(json.dumps([{"finger_id": r.finger_id, "role": r.role, "name": r.name} for r in records], indent=2))
+    else:
+        if not records:
+            print("No enrolled fingerprints.")
+        for r in records:
+            print(f"  slot={r.finger_id} role=0x{r.role:02x} name={r.name!r}")
+    return 0
 
-        if args.action == "delete":
-            resp = delete_finger(transport, uid, args.finger_id)
-            if args.json:
-                print(
-                    json.dumps(
-                        {"deleted": resp.ok, "finger_id": args.finger_id, "status": f"0x{resp.status:02x}"},
-                        indent=2,
-                    )
-                )
-            else:
-                print(f"DeleteFinger(slot={args.finger_id}): {'OK' if resp.ok else 'FAILED'} (0x{resp.status:02x})")
-            return 0 if resp.ok else 1
 
-        if args.action == "info":
-            info_resp = get_module_info(transport)
-            cfg = get_module_config(transport)
-            info_text = info_resp.payload.rstrip(b"\x00").decode("ascii", errors="replace")
-            if args.json:
-                print(
-                    json.dumps(
-                        {
-                            "module_info": info_text,
-                            "module_info_hex": info_resp.payload.hex(),
-                            "config_status": f"0x{cfg.status:02x}",
-                            "field1_hex": cfg.field1_16b.hex(),
-                            "field2_hex": cfg.field2_8b.hex(),
-                            "field3_hex": cfg.field3_8b.hex(),
-                            "field4_hex": cfg.field4_32b.hex(),
-                        },
-                        indent=2,
-                    )
-                )
-            else:
-                print(f"ModuleInfo : {info_text or info_resp.payload.hex()} (status=0x{info_resp.status:02x})")
-                print(
-                    f"ModuleCfg  : f1={cfg.field1_16b.hex()} f2={cfg.field2_8b.hex()} "
-                    f"f3={cfg.field3_8b.hex()} (status=0x{cfg.status:02x})"
-                )
-            return 0
+def _finger_verify(transport: ScsiTransport, args: argparse.Namespace, _uid: bytes) -> int:
+    res = verify_finger(transport)
+    if args.json:
+        print(
+            json.dumps(
+                {"matched": res.matched, "user_id_hex": res.user_id.hex(), "status": f"0x{res.status:02x}"},
+                indent=2,
+            )
+        )
+    else:
+        print(
+            f"VerifyFinger: {'MATCH' if res.matched else 'NO_MATCH'} "
+            f"(user_id={res.user_id.hex()}, status=0x{res.status:02x})"
+        )
+    return 0 if res.matched else 1
 
-        if args.action == "enroll":
-            steps_ok: list[dict[str, object]] = []
-            for step in range(1, 7):
-                if args.poll:
-                    detected = False
-                    for attempt in range(args.max_polls):
-                        if detect_finger(transport).finger_present:
-                            detected = True
-                            break
-                        if attempt + 1 < args.max_polls:
-                            time.sleep(args.interval)
-                    if not detected:
-                        if args.json:
-                            print(
-                                json.dumps(
-                                    {
-                                        "enrolled": False,
-                                        "finger_id": args.finger_id,
-                                        "role": args.role,
-                                        "name": args.name,
-                                        "failed_step": step,
-                                        "error": f"Timed out waiting for finger on enrollment press {step}/6.",
-                                        "steps": steps_ok,
-                                    },
-                                    indent=2,
-                                )
-                            )
-                        else:
-                            print(
-                                f"Error: Timed out waiting for finger on enrollment press {step}/6.",
-                                file=sys.stderr,
-                            )
-                        return 1
-                step_resp = enroll_finger_step(transport, uid, step)
-                steps_ok.append({"step": step, "ok": step_resp.ok, "status": f"0x{step_resp.status:02x}"})
-                if not args.json:
+
+def _finger_delete(transport: ScsiTransport, args: argparse.Namespace, uid: bytes) -> int:
+    resp = delete_finger(transport, uid, args.finger_id)
+    if args.json:
+        print(json.dumps({"deleted": resp.ok, "finger_id": args.finger_id, "status": f"0x{resp.status:02x}"}, indent=2))
+    else:
+        print(f"DeleteFinger(slot={args.finger_id}): {'OK' if resp.ok else 'FAILED'} (0x{resp.status:02x})")
+    return 0 if resp.ok else 1
+
+
+def _finger_rename(transport: ScsiTransport, args: argparse.Namespace, uid: bytes) -> int:
+    resp = update_finger_info(transport, uid, args.finger_id, args.role, args.name)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "updated": resp.ok,
+                    "finger_id": args.finger_id,
+                    "role": args.role,
+                    "name": args.name,
+                    "status": f"0x{resp.status:02x}",
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(
+            f"RenameFinger(slot={args.finger_id}, name={args.name!r}): "
+            f"{'OK' if resp.ok else 'FAILED'} (0x{resp.status:02x})"
+        )
+    return 0 if resp.ok else 1
+
+
+def _finger_info(transport: ScsiTransport, args: argparse.Namespace, _uid: bytes) -> int:
+    info_resp = get_module_info(transport)
+    cfg = get_module_config(transport)
+    info_text = info_resp.payload.rstrip(b"\x00").decode("ascii", errors="replace")
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "module_info": info_text,
+                    "module_info_hex": info_resp.payload.hex(),
+                    "config_status": f"0x{cfg.status:02x}",
+                    "field1_hex": cfg.field1_16b.hex(),
+                    "field2_hex": cfg.field2_8b.hex(),
+                    "field3_hex": cfg.field3_8b.hex(),
+                    "field4_hex": cfg.field4_32b.hex(),
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"ModuleInfo : {info_text or info_resp.payload.hex()} (status=0x{info_resp.status:02x})")
+        print(
+            f"ModuleCfg  : f1={cfg.field1_16b.hex()} f2={cfg.field2_8b.hex()} "
+            f"f3={cfg.field3_8b.hex()} (status=0x{cfg.status:02x})"
+        )
+    return 0
+
+
+def _finger_enroll(transport: ScsiTransport, args: argparse.Namespace, uid: bytes) -> int:
+    steps_ok: list[dict[str, object]] = []
+    for step in range(1, 7):
+        if args.poll:
+            detected = False
+            for attempt in range(args.max_polls):
+                if detect_finger(transport).finger_present:
+                    detected = True
+                    break
+                if attempt + 1 < args.max_polls:
+                    time.sleep(args.interval)
+            if not detected:
+                if args.json:
                     print(
-                        f"[step {step}/6] EnrollStep: {'OK' if step_resp.ok else 'FAILED'} (0x{step_resp.status:02x})"
-                    )
-                if not step_resp.ok:
-                    if args.json:
-                        print(
-                            json.dumps(
-                                {
-                                    "enrolled": False,
-                                    "finger_id": args.finger_id,
-                                    "role": args.role,
-                                    "name": args.name,
-                                    "failed_step": step,
-                                    "steps": steps_ok,
-                                },
-                                indent=2,
-                            )
+                        json.dumps(
+                            {
+                                "enrolled": False,
+                                "finger_id": args.finger_id,
+                                "role": args.role,
+                                "name": args.name,
+                                "failed_step": step,
+                                "error": f"Timed out waiting for finger on enrollment press {step}/6.",
+                                "steps": steps_ok,
+                            },
+                            indent=2,
                         )
-                    return 1
-            commit_resp = enroll_finger_commit(transport, uid, args.finger_id, args.role, args.name)
+                    )
+                else:
+                    print(f"Error: Timed out waiting for finger on enrollment press {step}/6.", file=sys.stderr)
+                return 1
+        step_resp = enroll_finger_step(transport, uid, step)
+        steps_ok.append({"step": step, "ok": step_resp.ok, "status": f"0x{step_resp.status:02x}"})
+        if not args.json:
+            print(f"[step {step}/6] EnrollStep: {'OK' if step_resp.ok else 'FAILED'} (0x{step_resp.status:02x})")
+        if not step_resp.ok:
             if args.json:
                 print(
                     json.dumps(
                         {
-                            "enrolled": commit_resp.ok,
+                            "enrolled": False,
                             "finger_id": args.finger_id,
                             "role": args.role,
                             "name": args.name,
-                            "commit_status": f"0x{commit_resp.status:02x}",
+                            "failed_step": step,
                             "steps": steps_ok,
                         },
                         indent=2,
                     )
                 )
-            else:
-                print(
-                    f"EnrollCommit(slot={args.finger_id}, name={args.name!r}): "
-                    f"{'OK' if commit_resp.ok else 'FAILED'} (0x{commit_resp.status:02x})"
-                )
-            return 0 if commit_resp.ok else 1
+            return 1
+    commit_resp = enroll_finger_commit(transport, uid, args.finger_id, args.role, args.name)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "enrolled": commit_resp.ok,
+                    "finger_id": args.finger_id,
+                    "role": args.role,
+                    "name": args.name,
+                    "commit_status": f"0x{commit_resp.status:02x}",
+                    "steps": steps_ok,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(
+            f"EnrollCommit(slot={args.finger_id}, name={args.name!r}): "
+            f"{'OK' if commit_resp.ok else 'FAILED'} (0x{commit_resp.status:02x})"
+        )
+    return 0 if commit_resp.ok else 1
 
-        polls = args.max_polls if args.poll else 1
-        for i in range(polls):
-            fp = detect_finger(transport)
-            if args.json:
-                print(json.dumps({"poll": i + 1, "finger_present": fp.finger_present, "status": f"0x{fp.status:02x}"}))
-            else:
-                print(f"[poll {i + 1}] Finger: {'PRESENT' if fp.finger_present else 'NONE'} (status=0x{fp.status:02x})")
-            if fp.finger_present and args.poll:
-                return 0
-            if i + 1 < polls:
-                time.sleep(args.interval)
-        return 1 if args.poll else 0
+
+def _finger_detect(transport: ScsiTransport, args: argparse.Namespace, _uid: bytes) -> int:
+    polls = args.max_polls if args.poll else 1
+    for i in range(polls):
+        fp = detect_finger(transport)
+        if args.json:
+            print(json.dumps({"poll": i + 1, "finger_present": fp.finger_present, "status": f"0x{fp.status:02x}"}))
+        else:
+            print(f"[poll {i + 1}] Finger: {'PRESENT' if fp.finger_present else 'NONE'} (status=0x{fp.status:02x})")
+        if fp.finger_present and args.poll:
+            return 0
+        if i + 1 < polls:
+            time.sleep(args.interval)
+    return 1 if args.poll else 0
+
+
+_FINGER_HANDLERS: dict[str, Callable[[ScsiTransport, argparse.Namespace, bytes], int]] = {
+    "auth-status": _finger_auth_status,
+    "enroll-state": _finger_enroll_state,
+    "list": _finger_list,
+    "verify": _finger_verify,
+    "delete": _finger_delete,
+    "rename": _finger_rename,
+    "info": _finger_info,
+    "enroll": _finger_enroll,
+    "detect": _finger_detect,
+}
+
+
+def _cmd_finger(args: argparse.Namespace) -> int:
+    _validate_poll_args(args)
+    uid = _parse_user_id(args.user_id) if args.action in ("delete", "enroll", "rename") else b""
+
+    connected = _connect_from_args(args)
+    try:
+        handler = _FINGER_HANDLERS[args.action]
+        return handler(connected.transport, args, uid)
     finally:
         connected.disconnect()
 
@@ -449,32 +508,31 @@ def _cmd_finger(args: argparse.Namespace) -> int:
 def _cmd_unlock(args: argparse.Namespace) -> int:
     _validate_poll_args(args)
     method = args.method
+    if args.admin and method == "finger":
+        raise ProtocolError("--admin cannot be combined with --method finger.")
     if args.admin and method == "checkin":
         method = "password"
 
-    strategy: AuthStrategy
-    if method == "finger":
-        strategy = BiometricAuthStrategy(poll=args.poll, max_polls=args.max_polls, interval_s=args.interval)
-    else:
-        pw = args.password if args.password is not None else getpass.getpass("Device password: ")
-        pw_bytes = pw.encode("utf-8")
-        if method == "password":
+    pw_bytes: bytes | None = None
+    if method != "finger":
+        pw_bytes = _read_secret(from_stdin=args.password_stdin, prompt="Device password: ")
+
+    connected = _connect_from_args(args)
+    transport = connected.transport
+    try:
+        strategy: AuthStrategy
+        if method == "finger":
+            strategy = BiometricAuthStrategy(poll=args.poll, max_polls=args.max_polls, interval_s=args.interval)
+        elif method == "password":
+            assert pw_bytes is not None
             strategy = DirectPasswordAuthStrategy(password=pw_bytes, is_admin=args.admin)
         else:
-            strategy = CheckInSdAuthStrategy(password=pw_bytes)
+            assert pw_bytes is not None
+            strategy = CheckInSdAuthStrategy(password=pw_bytes, profile=connected.profile)
 
-    transport = _open_transport_from_args(args)
-    connected = DisconnectedDevice().connect(transport)
-    try:
         auth = connected.authenticate(strategy)
-        if isinstance(strategy, CheckInSdAuthStrategy) and strategy.flag == 0:
-            # Observed on live hardware (UserTool.exe 0x0040b53b): CheckInSD(flag=0)
-            # authenticates and unlocks PrivDisk (LUN 1) in a single step; issuing a
-            # follow-up UnlockDisk (0xFB 0x42) returns Check Condition sense=0x090200.
-            auth.force_disconnect()
-        else:
-            unlocked = auth.unlock_privdisk()
-            unlocked.force_disconnect()
+        unlocked = auth.unlock_privdisk()
+        unlocked.force_disconnect()
         if args.json:
             print(
                 json.dumps(
@@ -500,9 +558,24 @@ def _cmd_unlock(args: argparse.Namespace) -> int:
         raise
 
 
+def _cmd_set_password(args: argparse.Namespace) -> int:
+    new_pw = _read_secret(from_stdin=args.password_stdin, prompt="New device password: ", confirm=True)
+    connected = _connect_from_args(args)
+    transport = connected.transport
+    try:
+        execute_scsi_command(transport, build_set_password(new_pw))
+        if args.json:
+            print(json.dumps({"password_updated": True, "device": transport.device_path}, indent=2))
+        else:
+            print(f"Device password updated on {transport.device_path}.")
+        return 0
+    finally:
+        connected.disconnect()
+
+
 def _cmd_lock(args: argparse.Namespace) -> int:
-    transport = _open_transport_from_args(args)
-    connected = DisconnectedDevice().connect(transport)
+    connected = _connect_from_args(args)
+    transport = connected.transport
     try:
         cmd = build_logout_sd()
         resp = transport.execute(cmd.cdb, direction=cmd.direction)
@@ -634,7 +707,7 @@ def build_parser() -> argparse.ArgumentParser:
     finger_p = subparsers.add_parser("finger", help="Biometric sensor polling, verification, and slot management.")
     finger_p.add_argument(
         "action",
-        choices=["detect", "auth-status", "verify", "list", "enroll-state", "delete", "enroll", "info"],
+        choices=["detect", "auth-status", "verify", "list", "enroll-state", "delete", "rename", "enroll", "info"],
         help="Biometric action to run.",
     )
     finger_p.add_argument(
@@ -647,11 +720,13 @@ def build_parser() -> argparse.ArgumentParser:
     finger_p.add_argument("--max-polls", type=int, default=20, help="Maximum poll attempts when --poll is set.")
     finger_p.add_argument("--interval", type=float, default=0.25, help="Seconds between polls.")
     finger_p.add_argument(
-        "--user-id", default="00000000", help="4-byte hex user_id for enroll/delete (default: 00000000)."
+        "--user-id", default="00000000", help="4-byte hex user_id for enroll/delete/rename (default: 00000000)."
     )
-    finger_p.add_argument("--finger-id", type=int, default=0, help="Fingerprint slot ID (0..9) for enroll/delete.")
-    finger_p.add_argument("--role", type=int, default=0, help="Role byte for enroll (0=user, 1=admin).")
-    finger_p.add_argument("--name", default="finger", help="Label (up to 16 UTF-8 bytes) for enroll.")
+    finger_p.add_argument(
+        "--finger-id", type=int, default=0, help="Fingerprint slot ID (0..9) for enroll/delete/rename."
+    )
+    finger_p.add_argument("--role", type=int, default=0, help="Role byte for enroll/rename (0=user, 1=admin).")
+    finger_p.add_argument("--name", default="finger", help="Label (up to 16 UTF-8 bytes) for enroll/rename.")
     finger_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     finger_p.set_defaults(func=_cmd_finger)
 
@@ -667,7 +742,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="checkin",
         help="Auth strategy: checkin (3DES CalcTransKey + CheckInSD), password (direct 0xFB 0x21), or finger.",
     )
-    unlock_p.add_argument("--password", default=None, help="Password (prompts interactively if omitted).")
+    unlock_p.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read password from stdin (1 line) instead of interactive hidden prompt (CWE-214 safe).",
+    )
     unlock_p.add_argument("--admin", action="store_true", help="Use VerifyAdminPassword (0xFB 0x40).")
     unlock_p.add_argument("--poll", action="store_true", help="Poll for finger presence when --method finger.")
     unlock_p.add_argument("--max-polls", type=int, default=20, help="Maximum poll attempts when --poll is set.")
@@ -675,6 +754,21 @@ def build_parser() -> argparse.ArgumentParser:
     unlock_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
     unlock_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     unlock_p.set_defaults(func=_cmd_unlock)
+
+    setpw_p = subparsers.add_parser("set-password", help="Update the device password via SetPassword (0xFB 0x23).")
+    setpw_p.add_argument(
+        "device", help=r"Device path (Linux: /dev/sg2 or 'auto', Windows: \\.\E:, PyUSB: usb://abcd:1000:2)"
+    )
+    _add_discovery_options(setpw_p)
+    _add_timeout_option(setpw_p)
+    setpw_p.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read new password from stdin (1 line) instead of interactive hidden prompt.",
+    )
+    setpw_p.add_argument("--mock", action="store_true", help="Use in-memory MockScsiTransport.")
+    setpw_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    setpw_p.set_defaults(func=_cmd_set_password)
 
     lock_p = subparsers.add_parser("lock", help="Lock PrivDisk via LogoutSD (0xFB 0x25).")
     lock_p.add_argument(

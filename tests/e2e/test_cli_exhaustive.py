@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import struct
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -32,7 +34,7 @@ def test_cli_probe_text_output(capsys: pytest.CaptureFixture[str]) -> None:
     assert "VrfAuth   : LOCKED" in out
 
 
-def test_cli_finger_unlock_lock_mock(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_finger_unlock_lock_mock(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["finger", "detect", "/dev/sg2", "--mock", "--poll", "--max-polls", "2"]) == 0
     assert "PRESENT" in capsys.readouterr().out
 
@@ -41,7 +43,8 @@ def test_cli_finger_unlock_lock_mock(capsys: pytest.CaptureFixture[str]) -> None
     assert auth_payload["auth_verified"] is False
     assert auth_payload["status"] == "0x01"
 
-    assert main(["unlock", "/dev/sg2", "--mock", "--password", "secret123"]) == 0
+    monkeypatch.setattr(sys, "stdin", io.StringIO("secret123\n"))
+    assert main(["unlock", "/dev/sg2", "--mock", "--password-stdin"]) == 0
     assert "unlocked" in capsys.readouterr().out
 
     assert main(["lock", "/dev/sg2", "--mock"]) == 0
