@@ -125,12 +125,12 @@ For the complete specification of all CLI subcommands, multi-device `--vid`/`--p
 
 ---
 
-## 6. Software-Layer Encryption Inside PrivDisk (`privvault`)
+## 6. Software-Layer Encryption Inside PrivDisk ([`privvault`](https://github.com/Seintian/privvault))
 
 For defense-in-depth software encryption of directories stored on PrivDisk (e.g., `protected/`):
 
 ```bash
-# Assuming your chosen companion encryption tool (e.g., privvault) is installed:
+uv tool install git+https://github.com/Seintian/privvault
 privvault status /run/media/$USER/<PRIVDISK_LABEL>/protected
 privvault decrypt /run/media/$USER/<PRIVDISK_LABEL>/protected
 ```

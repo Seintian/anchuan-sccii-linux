@@ -121,4 +121,5 @@ For permanent non-root Linux setup (`modprobe sg`, `/etc/modules-load.d/sg.conf`
 
 - `captures/` and `vendor/` are **gitignored**. Raw USB packet captures (which may contain biometric templates, credentials, or private disk sectors) and proprietary vendor binaries must never be committed to version control.
 - This project implements interoperability with the device's documented authentication and management protocols; it does not weaken or bypass hardware cryptographic controls.
+- For optional defense-in-depth software-layer encryption of directories stored inside PrivDisk, see the companion tool **[privvault](https://github.com/Seintian/privvault)** (`uv tool install git+https://github.com/Seintian/privvault`).
 - Licensed under **GNU GPL v3.0 or later** ([LICENSE](LICENSE)). Raw fingerprint image capture (`0xF8 0x0D`/`0x0E`) is intentionally kept library-only (not exposed in the CLI) in alignment with ISO/IEC 24745 and NIST SP 800-63B biometric privacy guidelines.

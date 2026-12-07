@@ -138,7 +138,7 @@ All protocol layers are grounded in static x86 disassembly of `DEVICEIO.dll`, `C
 
 - **Interoperability Scope (Security & Ethical Non-Goal):** This project implements clean-room userspace interoperability with the device's documented authentication and management protocols. It does **not** weaken, extract, or bypass hardware cryptographic controls, firmware signature checks, or Match-on-Chip biometric verification.
 - **No Kernel Driver Replacement:** On Linux and Windows, `anchuan-sccii-linux` operates strictly in userspace over standard OS SCSI pass-through (`SG_IO`, `SPTD`) or `libusb` BOT; it does not ship out-of-tree kernel modules.
-- **Filesystem Agnosticism:** The driver manages hardware authentication and LUN exposure only. Partition mounting (`udisksctl`, `mount`) and optional software-layer encryption (e.g., companion tool `privvault`) remain decoupled from the SCSI control plane.
+- **Filesystem Agnosticism:** The driver manages hardware authentication and LUN exposure only. Partition mounting (`udisksctl`, `mount`) and optional software-layer encryption (e.g., companion tool [`privvault`](https://github.com/Seintian/privvault)) remain decoupled from the SCSI control plane.
 
 ---
 

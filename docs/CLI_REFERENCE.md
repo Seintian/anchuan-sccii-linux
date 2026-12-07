@@ -22,14 +22,14 @@ Subcommands that communicate with hardware accept a positional `device` operand 
 - **`auto`** *(Cross-Platform)*: Invokes the platform `DiscoveryStrategy` (`discover_devices`) to locate an attached Aisino / Anchuan USB Key matching `--vid` (default `abcd`) and optional `--pid` (default `None`, matching **any PID** under the manufacturer VID).
   - **Linux (`LinuxSysfsDiscovery`)**: Selects the control Logical Unit Number (`LUN 2`, virtual CD-ROM), preferring `/dev/sgX` and falling back to `/dev/srX` if the `sg` kernel module is absent.
   - **Windows (`WindowsDriveDiscovery`)**: Enumerates removable/CD-ROM logical drives via Win32 `GetLogicalDriveStringsW` / `GetDriveTypeW` and probes `INQUIRY` / `GetFirmwareVer`.
-  - **macOS / Universal USB (`PyUsbDiscovery`)**: When `--transport usb` is selected (or on macOS when `pyusb` is installed via `uv sync --extra usb`), enumerates matching USB devices and returns a `usb://<vid>:<pid>:<lun>` target.
+  - **macOS / Universal USB (`PyUsbDiscovery`)**: When `--transport usb` is selected (or on macOS when `pyusb` is installed via `uv sync --extra usb`), enumerates matching USB devices and returns a `usb://<vid>:<pid>:<lun>` target (appending `@<bus>-<addr>` automatically when multiple devices are attached).
 - **Explicit OS Path or USB URI**:
   - Linux native: `/dev/sgX` (recommended for unprivileged vendor SCSI pass-through) or `/dev/srX` (requires `CAP_SYS_RAWIO`).
   - Windows native: `\\.\E:` (drive letter assigned to LUN 2) or `\\.\PHYSICALDRIVE<n>`.
-  - Cross-platform `libusb` BOT URI: `usb://<vid>:<pid>[:<lun>]` (e.g., `usb://abcd:1000:2`, default LUN `2`; requires `uv sync --extra usb`).
+  - Cross-platform `libusb` BOT URI: `usb://<vid>:<pid>[:<lun>][@<bus>-<addr>]` (e.g., `usb://abcd:1000:2` or `usb://abcd:1000:2@1-5`, default LUN `2`; requires `uv sync --extra usb`).
 - **`--mock`**: Bypasses OS device nodes and instantiates the deterministic in-memory `MockScsiTransport` for offline testing and continuous integration.
 
-#### Shared Hardware Subcommand Options (`probe`, `finger`, `unlock`, `lock`)
+#### Shared Hardware Subcommand Options (`probe`, `finger`, `unlock`, `set-password`, `lock`)
 
 | Option | Kind / Default | Valid Values | Description |
 |---|---|---|---|
@@ -100,7 +100,7 @@ anchuan-ctl probe <device|auto>
 
 | Operand / Option | Kind / Default | Valid Values & Placeholder Semantics | Description |
 |---|---|---|---|
-| `<device\|auto>` | positional (required) | `auto`, `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, `usb://<vid>:<pid>[:<lun>]`, or placeholder with `--mock` | Target SCSI device node or USB BOT URI. |
+| `<device\|auto>` | positional (required) | `auto`, `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, `usb://<vid>:<pid>[:<lun>][@<bus>-<addr>]`, or placeholder with `--mock` | Target SCSI device node or USB BOT URI. |
 | `--vid`, `--pid`, `--transport`, `--timeout` | shared options | see §1.1 | Device discovery filter, transport backend, and SCSI command timeout (`45.0` s default). |
 | `--mock` | flag (`false`) | boolean switch | Execute against `MockScsiTransport`. |
 | `--json` | flag (`false`) | boolean switch | Emit structured JSON output. |
@@ -110,10 +110,11 @@ anchuan-ctl probe <device|auto>
   2. `INQUIRY` (`0x12`, 6-byte CDB, 36 B IN)
   3. `GetFirmwareVer` (`0xFC 0x00`, 12-byte CDB, 512 B IN)
   4. `GetDiskLun` (`0xFC 0x02`, 12-byte CDB, 1 B IN)
-  5. `GetSN` (`0xFC 0x04`, 12-byte CDB, 16 B IN)
-  6. `DetectFinger` (`0xF8` tunnel, sub-opcode `0x02`)
-  7. `VrfAuth` (`0xF8` tunnel, sub-opcode `0xAA`)
-- **JSON Fields:** `device`, `vendor`, `product`, `revision`, `pdt`, `removable`, `firmware_version`, `lun`, `serial_hex`, `finger_present`, `auth_verified`, `vrf_status_byte`.
+  5. `GetSDState` (`0xFB 0x44`, 12-byte CDB, 1 B IN; tolerated as `UNSUPPORTED` on LUN 2)
+  6. `GetSN` (`0xFC 0x04`, 12-byte CDB, 16 B IN)
+  7. `DetectFinger` (`0xF8` tunnel, sub-opcode `0x02`)
+  8. `VrfAuth` (`0xF8` tunnel, sub-opcode `0xAA`)
+- **JSON Fields:** `device`, `profile`, `vendor`, `product`, `revision`, `pdt`, `removable`, `firmware_version`, `lun`, `serial_hex`, `sd_state`, `privdisk_unlocked`, `finger_present`, `auth_verified`, `vrf_status_byte`.
 
 ---
 
@@ -154,10 +155,10 @@ anchuan-ctl finger <action> <device|auto>
 | `--poll` | flag (`false`) | `detect`, `enroll` | boolean switch | Poll `DetectFinger` (`0x02`) prior to reading/capturing until finger contact is detected. |
 | `--max-polls N` | `int` (`20`) | `detect`, `enroll` | positive integer `N >= 1` | Maximum poll iterations when `--poll` is enabled. |
 | `--interval SECONDS` | `float` (`0.25`) | `detect`, `enroll` | non-negative float `SECONDS >= 0.0` | Delay in seconds between consecutive poll iterations. |
-| `--user-id HEX8` | `str` (`"00000000"`) | `enroll`, `delete` | exactly 8 hexadecimal characters (4 bytes, e.g. `00000000`, `01000000`) | 4-byte user identifier passed in the `0xF8` payload. |
-| `--finger-id SLOT` | `int` (`0`) | `enroll`, `delete` | integer `0..9` (hardware maximum: 10 slots) | Target fingerprint template slot index. |
-| `--role ROLE` | `int` (`0`) | `enroll` | unsigned byte `0..255` (`0` = standard user, `1` = administrator) | Privilege role byte recorded in the slot header. |
-| `--name LABEL` | `str` (`"finger"`) | `enroll` | UTF-8 string (NUL-padded / truncated to 16 bytes) | Human-readable slot label stored on the device. |
+| `--user-id HEX8` | `str` (`"00000000"`) | `enroll`, `delete`, `rename` | exactly 8 hexadecimal characters (4 bytes, e.g. `00000000`, `01000000`) | 4-byte user identifier passed in the `0xF8` payload. |
+| `--finger-id SLOT` | `int` (`0`) | `enroll`, `delete`, `rename` | integer `0..9` (hardware maximum: 10 slots) | Target fingerprint template slot index. |
+| `--role ROLE` | `int` (`0`) | `enroll`, `rename` | unsigned byte `0..255` (`0` = standard user, `1` = administrator) | Privilege role byte recorded in the slot header. |
+| `--name LABEL` | `str` (`"finger"`) | `enroll`, `rename` | UTF-8 string (NUL-padded / truncated to 16 bytes) | Human-readable slot label stored on the device. |
 
 #### JSON Output Schemas (`--json`)
 
