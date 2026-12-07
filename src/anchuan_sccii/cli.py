@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import platform
 import sys
 import time
@@ -96,8 +97,8 @@ def _parse_usb_hex_id(value: str, *, flag_name: str) -> str:
 
 
 def _parse_timeout_ms(timeout_s: float) -> int:
-    if timeout_s <= 0:
-        raise ProtocolError(f"--timeout must be > 0 seconds, got {timeout_s}.")
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ProtocolError(f"--timeout must be a finite number > 0 seconds, got {timeout_s}.")
     return max(1, round(timeout_s * 1000))
 
 
@@ -149,8 +150,8 @@ def _parse_user_id(raw_hex: str) -> bytes:
 def _validate_poll_args(args: argparse.Namespace) -> None:
     if args.max_polls < 1:
         raise ProtocolError(f"--max-polls must be >= 1, got {args.max_polls}.")
-    if args.interval < 0:
-        raise ProtocolError(f"--interval must be >= 0, got {args.interval}.")
+    if not math.isfinite(args.interval) or args.interval < 0:
+        raise ProtocolError(f"--interval must be a finite number >= 0, got {args.interval}.")
 
 
 def _open_transport_from_args(args: argparse.Namespace) -> tuple[ScsiTransport, int]:
@@ -170,8 +171,10 @@ def _open_transport_from_args(args: argparse.Namespace) -> tuple[ScsiTransport, 
 
 
 def _connect_from_args(args: argparse.Namespace) -> ConnectedDevice:
+    vid = int(_parse_usb_hex_id(args.vid, flag_name="--vid"), 16)
+    pid = int(_parse_usb_hex_id(args.pid, flag_name="--pid"), 16) if args.pid is not None else None
     transport, handshake_ms = _open_transport_from_args(args)
-    return DisconnectedDevice().connect(transport, handshake_timeout_ms=handshake_ms)
+    return DisconnectedDevice().connect(transport, handshake_timeout_ms=handshake_ms, vid=vid, pid=pid)
 
 
 def _cmd_discover(args: argparse.Namespace) -> int:

@@ -349,6 +349,15 @@ def test_cli_timeout_handshake_propagation_and_discover_pyusb_fallback(
     capsys.readouterr()
     assert seen_handshake == [1500]
 
+    # Non-finite --timeout and --interval are rejected cleanly as ProtocolError (not ValueError)
+    for bad_val in ("nan", "inf"):
+        assert cli.main(["probe", "/dev/sg2", "--mock", "--timeout", bad_val]) == 1
+        err = capsys.readouterr().err
+        assert "Error:" in err and "Unexpected" not in err
+        assert cli.main(["finger", "detect", "/dev/sg2", "--mock", "--interval", bad_val]) == 1
+        err = capsys.readouterr().err
+        assert "Error:" in err and "Unexpected" not in err
+
     # 2. discover uses unified discover_devices() (including PyUSB fallback)
     fake_usb_dev = AnchuanDeviceInfo(
         usb_bus_id="1-4",

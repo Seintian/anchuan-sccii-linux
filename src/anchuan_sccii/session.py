@@ -172,6 +172,8 @@ class DisconnectedDevice:
         *,
         expected_vendor: str | None = None,
         handshake_timeout_ms: int = DEFAULT_HANDSHAKE_TIMEOUT_MS,
+        vid: int | None = None,
+        pid: int | None = None,
         profile: DeviceProfile | None = None,
         registry: DeviceProfileRegistry = DEFAULT_REGISTRY,
     ) -> ConnectedDevice:
@@ -189,7 +191,7 @@ class DisconnectedDevice:
             transport.close()
             raise
 
-        resolved_profile = profile or registry.match(inquiry_vendor=inquiry.vendor)
+        resolved_profile = profile or registry.match(vid=vid, pid=pid, inquiry_vendor=inquiry.vendor)
         return ConnectedDevice(
             transport=transport,
             inquiry=inquiry,
