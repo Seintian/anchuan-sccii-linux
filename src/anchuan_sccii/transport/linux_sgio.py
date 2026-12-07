@@ -65,9 +65,6 @@ class SgIoHdr(ctypes.Structure):
     ]
 
 
-_SgIoHdr = SgIoHdr
-
-
 class LinuxSgIoTransport:
     """SCSI Pass-Through transport using Linux SG_IO ioctl on /dev/sg* devices."""
 
@@ -162,7 +159,7 @@ class LinuxSgIoTransport:
             data_buf = None
             dxfer_len = 0
 
-        hdr = _SgIoHdr()
+        hdr = SgIoHdr()
         hdr.interface_id = ord("S")
         hdr.dxfer_direction = dxfer_dir
         hdr.cmd_len = len(cdb)

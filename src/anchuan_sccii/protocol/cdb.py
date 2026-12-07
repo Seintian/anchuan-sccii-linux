@@ -93,7 +93,12 @@ class SecureDiskState:
         return self.raw_byte != 0
 
 
-def execute_scsi_command(transport: ScsiTransport, cmd: ScsiCommand) -> ScsiResponse:
+def execute_scsi_command(
+    transport: ScsiTransport,
+    cmd: ScsiCommand,
+    *,
+    timeout_ms: int | None = None,
+) -> ScsiResponse:
     """Execute a typed `ScsiCommand` on `transport`, mapping transport/status failures."""
     try:
         resp = transport.execute(
@@ -101,6 +106,7 @@ def execute_scsi_command(transport: ScsiTransport, cmd: ScsiCommand) -> ScsiResp
             direction=cmd.direction,
             data_out=cmd.data_out,
             data_in_len=cmd.data_in_len,
+            timeout_ms=timeout_ms,
         )
     except TransportError as exc:
         raise DeviceDisconnectedError(f"Device transport lost during {cmd.name}: {exc}") from exc

@@ -14,24 +14,17 @@ from anchuan_sccii.session import DisconnectedDevice
 from anchuan_sccii.transport.mock import MockScsiTransport
 
 
-def test_disconnected_rejects_invalid_transitions() -> None:
+def test_typestate_omits_illegal_transitions_statically() -> None:
     dev = DisconnectedDevice()
-    with pytest.raises(InvalidDeviceStateError):
-        dev.authenticate(b"pw")
-    with pytest.raises(InvalidDeviceStateError):
-        dev.unlock_privdisk()
-    with pytest.raises(InvalidDeviceStateError):
-        dev.logout()
+    assert not hasattr(dev, "authenticate")
+    assert not hasattr(dev, "unlock_privdisk")
+    assert not hasattr(dev, "logout")
 
-
-def test_connected_rejects_unlock_and_logout() -> None:
     mock = MockScsiTransport()
-    connected = DisconnectedDevice().connect(mock, expected_vendor="ANCHUAN")
+    connected = dev.connect(mock, expected_vendor="ANCHUAN")
     try:
-        with pytest.raises(InvalidDeviceStateError):
-            connected.unlock_privdisk()
-        with pytest.raises(InvalidDeviceStateError):
-            connected.logout()
+        assert not hasattr(connected, "unlock_privdisk")
+        assert not hasattr(connected, "logout")
     finally:
         connected.disconnect()
 
@@ -50,8 +43,7 @@ def test_linear_token_prevents_stale_state_reuse() -> None:
     unlocked = authed.unlock_privdisk()
     with pytest.raises(InvalidDeviceStateError):
         authed.unlock_privdisk()
-    with pytest.raises(InvalidDeviceStateError):
-        unlocked.unlock_privdisk()
+    assert not hasattr(unlocked, "unlock_privdisk")
 
     unlocked.disconnect()
 

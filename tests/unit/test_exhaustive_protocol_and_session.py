@@ -9,7 +9,6 @@ import pytest
 
 from anchuan_sccii.exceptions import (
     DeviceDisconnectedError,
-    InvalidDeviceStateError,
     ProtocolError,
     ScsiCommandError,
     TransportError,
@@ -134,9 +133,7 @@ def test_session_unlocked_firmware_and_invalid_transitions() -> None:
     assert "SCCII" in unlocked.get_firmware_version().version
     assert unlocked.send_cos(b"\x00\x84\x00\x00\x04").ok
     assert len(unlocked.execute_vendor(b"UNLOCKED")) == 512
-
-    with pytest.raises(InvalidDeviceStateError, match="already unlocked"):
-        unlocked.unlock_privdisk()
+    assert not hasattr(unlocked, "unlock_privdisk")
 
     unlocked.disconnect()
 
