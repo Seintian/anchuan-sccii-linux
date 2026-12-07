@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import platform
 from types import TracebackType
+from typing import Any
 
 from anchuan_sccii.exceptions import TransportError
 from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
@@ -52,9 +53,10 @@ class _ScsiPassThroughDirectWithBuffers(ctypes.Structure):
     ]
 
 
-def _get_kernel32() -> ctypes.WinDLL:
+def _get_kernel32() -> Any:
     """Return kernel32 WinDLL with use_last_error=True and explicit 64-bit-safe signatures."""
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ctypes_mod: Any = ctypes
+    kernel32 = ctypes_mod.WinDLL("kernel32", use_last_error=True)
 
     kernel32.CreateFileW.argtypes = [
         ctypes.c_wchar_p,
@@ -94,7 +96,7 @@ class WindowsSptdTransport:
         self._device_path = device_path
         self._default_timeout_ms = default_timeout_ms
         self._handle: int | None = None
-        self._kernel32: ctypes.WinDLL | None = None
+        self._kernel32: Any = None
 
     @property
     def device_path(self) -> str:
@@ -134,7 +136,8 @@ class WindowsSptdTransport:
             None,
         )
         if handle is None or handle == invalid_handle:
-            err = ctypes.get_last_error()
+            ctypes_mod: Any = ctypes
+            err = ctypes_mod.get_last_error()
             raise TransportError(f"CreateFileW({self._device_path!r}) failed with WinError {err}.")
         self._kernel32 = kernel32
         self._handle = int(handle)
@@ -205,7 +208,8 @@ class WindowsSptdTransport:
             None,
         )
         if not ok:
-            err = ctypes.get_last_error()
+            ctypes_mod: Any = ctypes
+            err = ctypes_mod.get_last_error()
             raise TransportError(f"DeviceIoControl(IOCTL_SCSI_PASS_THROUGH_DIRECT) failed with WinError {err}.")
 
         if data_buf is not None and buf.sptd.DataIn == SCSI_IOCTL_DATA_IN:

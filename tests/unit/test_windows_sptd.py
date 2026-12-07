@@ -54,6 +54,7 @@ class _FakeKernel32:
 
     def _close_handle(self, handle: Any) -> int:
         val = handle.value if isinstance(handle, ctypes.c_void_p) else int(handle)
+        assert val is not None
         self.closed_handles.append(val)
         return 1
 
@@ -126,19 +127,20 @@ def test_windows_sptd_open_close_and_context_manager(monkeypatch: pytest.MonkeyP
     for bad_handle in (ctypes.c_void_p(-1).value, None):
         monkeypatch.setattr(windows_sptd, "_get_kernel32", lambda h=bad_handle: _FakeKernel32(create_result=h))
         t_err = WindowsSptdTransport(r"\\.\E:")
-        with pytest.raises(TransportError, match="CreateFileW.*WinError 5"):
+        with pytest.raises(TransportError, match=r"CreateFileW.*WinError 5"):
             t_err.open()
         assert t_err.is_open is False
 
     fake_k32 = _FakeKernel32(create_result=0xABCD)
     monkeypatch.setattr(windows_sptd, "_get_kernel32", lambda: fake_k32)
 
-    with WindowsSptdTransport(r"\\.\E:") as t:
-        assert t.is_open is True
+    t = WindowsSptdTransport(r"\\.\E:")
+    with t:
+        assert t.is_open
         t.open()  # idempotent
         assert t.device_path == r"\\.\E:"
 
-    assert t.is_open is False
+    assert not t._handle
     assert fake_k32.closed_handles == [0xABCD]
 
 
@@ -204,6 +206,8 @@ def test_windows_sptd_execute_directions_residue_sense_and_errors(monkeypatch: p
     # DeviceIoControl returning 0 must raise TransportError with WinError
     fail_k32 = _FakeKernel32(create_result=0x43, ioctl_impl=lambda _buf: 0)
     monkeypatch.setattr(windows_sptd, "_get_kernel32", lambda: fail_k32)
-    with WindowsSptdTransport(r"\\.\E:") as t_fail:
-        with pytest.raises(TransportError, match="DeviceIoControl.*WinError 31"):
-            t_fail.execute(b"\x00" * 6)
+    with (
+        WindowsSptdTransport(r"\\.\E:") as t_fail,
+        pytest.raises(TransportError, match=r"DeviceIoControl.*WinError 31"),
+    ):
+        t_fail.execute(b"\x00" * 6)

@@ -57,6 +57,7 @@ class _FakeUsbDevice:
         self.detached: list[int] = []
         self.attached: list[int] = []
         self.halted_cleared: list[int] = []
+        self.ctrl_transfers: list[tuple[int, int, int, int]] = []
 
     def get_active_configuration(self) -> list[_FakeInterface]:
         return [self._intf]
@@ -72,6 +73,18 @@ class _FakeUsbDevice:
 
     def clear_halt(self, ep_addr: int) -> None:
         self.halted_cleared.append(ep_addr)
+
+    def ctrl_transfer(
+        self,
+        bm_request_type: int,
+        b_request: int,
+        w_value: int,
+        w_index: int,
+        data_or_w_length: Any,
+        timeout: int | None = None,
+    ) -> int:
+        self.ctrl_transfers.append((bm_request_type, b_request, w_value, w_index))
+        return 0
 
 
 def _make_fake_pyusb(dev: _FakeUsbDevice | None) -> tuple[Any, Any, dict[str, int]]:
@@ -108,10 +121,12 @@ def _make_fake_pyusb(dev: _FakeUsbDevice | None) -> tuple[Any, Any, dict[str, in
 
 
 def test_parse_usb_uri_and_factory() -> None:
-    assert parse_usb_uri("usb://abcd:1000") == (0xABCD, 0x1000, 2)
-    assert parse_usb_uri("usb://0xabcd:0x1000:1") == (0xABCD, 0x1000, 1)
-    assert parse_usb_uri("usb://abcd:*:2") == (0xABCD, None, 2)
-    assert parse_usb_uri("usb://abcd:any:0") == (0xABCD, None, 0)
+    assert parse_usb_uri("usb://abcd:1000") == (0xABCD, 0x1000, 2, None, None)
+    assert parse_usb_uri("usb://0xabcd:0x1000:1") == (0xABCD, 0x1000, 1, None, None)
+    assert parse_usb_uri("usb://abcd:*:2") == (0xABCD, None, 2, None, None)
+    assert parse_usb_uri("usb://abcd:any:0") == (0xABCD, None, 0, None, None)
+    assert parse_usb_uri("usb://abcd:1000:2@1-5") == (0xABCD, 0x1000, 2, 1, 5)
+    assert parse_usb_uri("usb://abcd:1000@3-12") == (0xABCD, 0x1000, 2, 3, 12)
 
     for bad in (
         "http://abcd:1000",
@@ -122,13 +137,16 @@ def test_parse_usb_uri_and_factory() -> None:
         "usb://abcd:10000",
         "usb://abcd:1000:bad",
         "usb://abcd:1000:16",
+        "usb://abcd:1000:2@1",
+        "usb://abcd:1000:2@a-b",
+        "usb://abcd:1000:2@-1-2",
     ):
         with pytest.raises(TransportError):
             parse_usb_uri(bad)
 
-    t = create_platform_transport("usb://abcd:1000:2", timeout_ms=3_000)
+    t = create_platform_transport("usb://abcd:1000:2@1-5", timeout_ms=3_000)
     assert isinstance(t, PyUsbBotTransport)
-    assert t.device_path == "usb://abcd:1000:2"
+    assert t.device_path == "usb://abcd:1000:2@1-5"
 
     with pytest.raises(TransportError, match="Transport mode 'usb'"):
         create_platform_transport("/dev/sg2", transport_mode="usb")
@@ -181,33 +199,63 @@ def test_pyusb_bot_lifecycle_transfers_and_stall_recovery(monkeypatch: pytest.Mo
         assert len(ep_out.writes[-1][0]) == CBW_SIZE
 
         # 2. DATA_OUT + CSW FAILED (0x01 -> SCSI CHECK CONDITION 0x02) (tag=2)
-        ep_in.read_queue.append(struct.pack("<4sIIB", CSW_SIGNATURE, 2, 0, 0x01))
+        #    Auto-sense REQUEST SENSE (0x03) executes with tag=3 and populates sense bytes.
+        sense_18 = bytes([0x70, 0x00, 0x09]) + b"\x00" * 9 + bytes([0x02, 0x00]) + b"\x00" * 4
+        ep_in.read_queue.extend(
+            [
+                struct.pack("<4sIIB", CSW_SIGNATURE, 2, 0, 0x01),
+                sense_18,
+                struct.pack("<4sIIB", CSW_SIGNATURE, 3, 0, 0x00),
+            ]
+        )
         resp_out = t.execute(b"\xf8" + b"\x00" * 11, direction=DataDirection.OUT, data_out=b"\x02")
         assert resp_out.status == 0x02
         assert resp_out.ok is False
+        assert resp_out.sense == sense_18
+        assert resp_out.sense_code == 0x090200
 
-        # 3. Stall recovery on CSW read (tag=3)
+        # 3. Stall recovery on CSW read (tag=4)
         ep_in.read_queue.extend(
             [
                 RuntimeError("USB Pipe Stall"),
-                struct.pack("<4sIIB", CSW_SIGNATURE, 3, 0, 0x00),
+                struct.pack("<4sIIB", CSW_SIGNATURE, 4, 0, 0x00),
             ]
         )
         resp_none = t.execute(b"\x00" * 6, direction=DataDirection.NONE)
         assert resp_none.ok
         assert 0x81 in dev.halted_cleared
 
-        # 4. CSW phase error -> TransportError (tag=4)
-        ep_in.read_queue.append(struct.pack("<4sIIB", CSW_SIGNATURE, 4, 0, 0x02))
+        # 4. CSW phase error -> Bulk-Only Reset + clear_halt + TransportError (tag=5)
+        ep_in.read_queue.append(struct.pack("<4sIIB", CSW_SIGNATURE, 5, 0, 0x02))
         with pytest.raises(TransportError, match="phase error"):
             t.execute(b"\x00" * 6, direction=DataDirection.NONE)
+        assert (0x21, 0xFF, 0, 0) in dev.ctrl_transfers
+        assert 0x02 in dev.halted_cleared
 
-        # 5. CSW tag mismatch -> TransportError (tag=5)
+        # 5. CSW tag mismatch -> TransportError (tag=6)
         ep_in.read_queue.append(struct.pack("<4sIIB", CSW_SIGNATURE, 999, 0, 0x00))
         with pytest.raises(TransportError, match="tag mismatch"):
             t.execute(b"\x00" * 6, direction=DataDirection.NONE)
 
-    assert t.is_open is False
+    assert t._dev is None
     assert state["released"] == 1
     assert state["disposed"] == 1
+    assert dev.attached == [0]
+
+
+def test_pyusb_bot_open_failure_releases_interface_and_reattaches_driver(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Missing bulk endpoints after claim_interface must still release interface & reattach kernel driver
+    intf_no_eps = _FakeInterface(0, [])
+    dev = _FakeUsbDevice(intf_no_eps)
+    usb_core, usb_util, state = _make_fake_pyusb(dev)
+    monkeypatch.setattr("anchuan_sccii.transport.pyusb_bot._import_pyusb", lambda: (usb_core, usb_util))
+
+    t = PyUsbBotTransport(0xABCD, 0x1000)
+    with pytest.raises(TransportError, match="bulk endpoints not found"):
+        t.open()
+    assert not t.is_open
+    assert state["claimed"] == 1
+    assert state["released"] == 1
+    assert state["disposed"] == 1
+    assert dev.detached == [0]
     assert dev.attached == [0]

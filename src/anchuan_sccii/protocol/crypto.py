@@ -264,7 +264,7 @@ def build_checkin_proof(
 
     Matches `UserTool.exe` (`0x0040b4a5..0x0040b546`) and `DiskImage.dll::des_crypt`:
     - Derives 32-byte `trans_key = calc_trans_key(password, seed[:512])`
-    - Encrypts `trans_key[0:32]` (4 × 8B blocks) using either `DiskImage.dll`
+    - Encrypts `trans_key[0:32]` (4 x 8B blocks) using either `DiskImage.dll`
       little-endian-word 3DES-EDE-ECB (`des_word_endian="little"`) or standard
       big-endian FIPS 46-3 3DES-EDE-ECB (`des_word_endian="big"`) with `key_24 = trans_key[8:32]`
     - Returns `encrypted_32 + seed[32:512]` (512 bytes)

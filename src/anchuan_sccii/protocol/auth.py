@@ -72,12 +72,12 @@ class CheckInSdAuthStrategy:
     profile: DeviceProfile | None = None
 
     def __post_init__(self) -> None:
-        endian = self._effective_des_word_endian
+        endian = self.effective_des_word_endian
         if endian not in ("little", "big"):
             raise ProtocolError(f"des_word_endian must be 'little' or 'big', got {endian!r}")
 
     @property
-    def _effective_flag(self) -> int:
+    def effective_flag(self) -> int:
         if self.flag is not None:
             return self.flag
         if self.profile is not None:
@@ -85,7 +85,7 @@ class CheckInSdAuthStrategy:
         return 0
 
     @property
-    def _effective_des_word_endian(self) -> Literal["little", "big"]:
+    def effective_des_word_endian(self) -> Literal["little", "big"]:
         if self.des_word_endian is not None:
             return self.des_word_endian
         if self.profile is not None:
@@ -108,9 +108,9 @@ class CheckInSdAuthStrategy:
                 self.password,
                 seed_resp.data,
                 max_len=self.max_len,
-                des_word_endian=self._effective_des_word_endian,
+                des_word_endian=self.effective_des_word_endian,
             )
-            execute_scsi_command(transport, build_check_in_sd(proof, flag=self._effective_flag))
+            execute_scsi_command(transport, build_check_in_sd(proof, flag=self.effective_flag))
         except ScsiCommandError as exc:
             raise AuthenticationError(f"Device rejected CheckInSD credentials: {exc}") from exc
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import TracebackType
+from typing import Literal
 
 from anchuan_sccii.exceptions import TransportError
 from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
@@ -48,6 +49,7 @@ class MockScsiTransport:
         lun: int = 1,
         ready: bool = True,
         verify_checkin_proof: bool = False,
+        des_word_endian: Literal["little", "big"] = "little",
         default_timeout_ms: int = DEFAULT_TIMEOUT_MS,
     ) -> None:
         self._device_path = device_path
@@ -75,6 +77,7 @@ class MockScsiTransport:
         self.module_config: bytes = bytes(range(64))
         self.data_key_seed: bytes = bytes([i & 0xFF for i in range(512)])
         self.verify_checkin_proof = verify_checkin_proof
+        self.des_word_endian = des_word_endian
         self.finger_present = True
         self.finger_matches = True
         self.history: list[RecordedCommand] = []
@@ -208,11 +211,18 @@ class MockScsiTransport:
             if self.verify_checkin_proof:
                 from anchuan_sccii.protocol.crypto import build_checkin_proof
 
-                expected = build_checkin_proof(self._expected_password, self.data_key_seed)
+                expected = build_checkin_proof(
+                    self._expected_password,
+                    self.data_key_seed,
+                    des_word_endian=self.des_word_endian,
+                )
                 if data_out[:512] != expected:
                     self.authenticated = False
                     return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x21, 0x00))
             self.authenticated = True
+            # Mirror live hardware: CheckInSD(flag=0 -> cdb[6]==0x01) unlocks PrivDisk in one step
+            if len(cdb) > 6 and cdb[6] == 0x01:
+                self.privdisk_unlocked = True
             return ScsiResponse(status=SCSI_STATUS_GOOD)
 
         if subcmd == 0x23:  # SetPassword (512 B OUT)
@@ -234,6 +244,8 @@ class MockScsiTransport:
         if subcmd == 0x42:  # UnlockDisk
             if not self.authenticated:
                 return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x20, 0x02))
+            if self.privdisk_unlocked:
+                return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x09, 0x02, 0x00))
             self.privdisk_unlocked = True
             return ScsiResponse(status=SCSI_STATUS_GOOD)
 

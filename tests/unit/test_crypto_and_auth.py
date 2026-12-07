@@ -166,7 +166,7 @@ def test_auth_strategy_edge_cases_and_error_mapping() -> None:
             direction: DataDirection = DataDirection.NONE,
             data_out: bytes = b"",
             data_in_len: int = 0,
-            timeout_ms: int = 45_000,
+            timeout_ms: int | None = None,
         ) -> ScsiResponse:
             if cdb[0] == 0xF8:
                 return ScsiResponse(status=0x02, sense=b"\x70\x00\x05" + b"\x00" * 15)
@@ -188,7 +188,7 @@ def test_auth_strategy_edge_cases_and_error_mapping() -> None:
             direction: DataDirection = DataDirection.NONE,
             data_out: bytes = b"",
             data_in_len: int = 0,
-            timeout_ms: int = 45_000,
+            timeout_ms: int | None = None,
         ) -> ScsiResponse:
             if cdb[0] == 0xF8:
                 raise TransportError("USB unplugged")

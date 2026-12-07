@@ -152,5 +152,5 @@ def test_calc_trans_key_edge_cases_and_sector_bounds() -> None:
         build_get_data_key(0)
     with pytest.raises(ProtocolError, match="Sector count"):
         build_get_seed_key(0)
-    with pytest.raises(ProtocolError, match="0xFFFF|65535"):
+    with pytest.raises(ProtocolError, match=r"0xFFFF|65535"):
         pad_to_sectors(b"\x01" * (65536 * 512))

@@ -288,7 +288,7 @@ def test_biometric_error_paths_and_status_checks() -> None:
         list_fingers(t_err_fp)
 
     # get_module_config non-zero status and truncated payload -> ProtocolError
-    with pytest.raises(ProtocolError, match="GetModuleConfig.*failed"):
+    with pytest.raises(ProtocolError, match=r"GetModuleConfig.*failed"):
         get_module_config(t_err_fp)
 
     t_short_cfg = _CustomBioMock(b"\x00" + b"\xaa" * 10)

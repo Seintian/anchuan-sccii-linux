@@ -126,7 +126,8 @@ def test_linux_sgio_execute_directions_and_errors(monkeypatch: pytest.MonkeyPatc
         hdr.driver_status = 0x08
         hdr.sb_len_wr = 18
         sbuf = (ctypes.c_char * 18).from_address(hdr.sbp)
-        sbuf[0:18] = bytes([0x70, 0x00, 0x05]) + b"\x00" * 9 + bytes([0x24, 0x00]) + b"\x00" * 4
+        sense_payload = bytes([0x70, 0x00, 0x05]) + b"\x00" * 9 + bytes([0x24, 0x00]) + b"\x00" * 4
+        ctypes.memmove(sbuf, sense_payload, len(sense_payload))
         return 0
 
     monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(ioctl=fake_ioctl_driver_sense))
