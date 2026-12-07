@@ -259,3 +259,125 @@ def test_pyusb_bot_open_failure_releases_interface_and_reattaches_driver(monkeyp
     assert state["disposed"] == 1
     assert dev.detached == [0]
     assert dev.attached == [0]
+
+
+def test_pyusb_bot_validation_and_error_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Constructor validation
+    with pytest.raises(TransportError, match="Invalid USB VID"):
+        PyUsbBotTransport(0x10000)
+    with pytest.raises(TransportError, match="Invalid USB PID"):
+        PyUsbBotTransport(0xABCD, 0x10000)
+    with pytest.raises(TransportError, match="Invalid SCSI LUN"):
+        PyUsbBotTransport(0xABCD, 0x1000, lun=16)
+    with pytest.raises(TransportError, match="Invalid default_timeout_ms"):
+        PyUsbBotTransport(0xABCD, 0x1000, default_timeout_ms=-1)
+
+    # open() lookup error & not-found error with bus/address kwargs
+    seen_kwargs: dict[str, Any] = {}
+
+    def _find_none(**kwargs: Any) -> None:
+        seen_kwargs.update(kwargs)
+        return None
+
+    _, usb_util, _ = _make_fake_pyusb(None)
+    monkeypatch.setattr(
+        "anchuan_sccii.transport.pyusb_bot._import_pyusb",
+        lambda: (types.SimpleNamespace(find=_find_none), usb_util),
+    )
+    t_loc = PyUsbBotTransport(0xABCD, 0x1000, bus=1, address=5)
+    assert t_loc.device_path == "usb://abcd:1000:2@1-5"
+    with pytest.raises(TransportError, match="No USB device found"):
+        t_loc.open()
+    assert seen_kwargs == {"idVendor": 0xABCD, "idProduct": 0x1000, "bus": 1, "address": 5}
+
+    monkeypatch.setattr(
+        "anchuan_sccii.transport.pyusb_bot._import_pyusb",
+        lambda: (
+            types.SimpleNamespace(find=lambda **_kw: (_ for _ in ()).throw(RuntimeError("libusb boom"))),
+            usb_util,
+        ),
+    )
+    with pytest.raises(TransportError, match="PyUSB device lookup failed"):
+        t_loc.open()
+
+    # Open with set_configuration() fallback + non-MSC interface fallback + execute() error paths
+    ep_out = _FakeEndpoint(0x02, 0x02)
+    ep_in = _FakeEndpoint(0x81, 0x02)
+    intf_other = _FakeInterface(0, [ep_out, ep_in])
+    intf_other.bInterfaceClass = 0xFF
+    dev = _FakeUsbDevice(intf_other)
+    cfg_calls = {"n": 0}
+
+    class _FakeCfg:
+        def __init__(self, intf: Any) -> None:
+            self._intf = intf
+
+        def __iter__(self) -> Any:
+            return iter([self._intf])
+
+        def __getitem__(self, key: Any) -> Any:
+            assert key == (0, 0)
+            return self._intf
+
+    def _flaky_cfg() -> Any:
+        cfg_calls["n"] += 1
+        if cfg_calls["n"] == 1:
+            raise RuntimeError("not configured")
+        return _FakeCfg(intf_other)
+
+    dev.get_active_configuration = _flaky_cfg  # type: ignore[method-assign]
+    dev.set_configuration = lambda: None  # type: ignore[attr-defined]
+    usb_core, usb_util, _ = _make_fake_pyusb(dev)
+    monkeypatch.setattr("anchuan_sccii.transport.pyusb_bot._import_pyusb", lambda: (usb_core, usb_util))
+
+    with PyUsbBotTransport(0xABCD, 0x1000) as t:
+        # Invalid execute() arguments
+        with pytest.raises(TransportError, match="Invalid CDB length"):
+            t.execute(b"")
+        with pytest.raises(TransportError, match="Invalid data_in_len"):
+            t.execute(b"\x00" * 6, data_in_len=-1)
+        with pytest.raises(TransportError, match="Invalid timeout_ms"):
+            t.execute(b"\x00" * 6, timeout_ms=-5)
+
+        # Tag wraparound from 0xFFFFFFFF -> 1
+        t._tag = 0xFFFFFFFF
+        assert t._next_tag() == 1
+        t._tag = 0
+
+        # Invalid CSW length (tag=1)
+        ep_in.read_queue.append(b"SHORT")
+        with pytest.raises(TransportError, match="Invalid USB BOT CSW length"):
+            t.execute(b"\x00" * 6)
+
+        # Invalid CSW signature (tag=2)
+        ep_in.read_queue.append(struct.pack("<4sIIB", b"XXXX", 2, 0, 0x00))
+        with pytest.raises(TransportError, match="Invalid USB BOT CSW signature"):
+            t.execute(b"\x00" * 6)
+
+        # CSW double read failure (tag=3)
+        ep_in.read_queue.extend([RuntimeError("stall 1"), RuntimeError("stall 2")])
+        with pytest.raises(TransportError, match="CSW read failed"):
+            t.execute(b"\x00" * 6)
+
+        # DATA_IN stall recovery + auto-sense TransportError suppression (tag=4, auto-sense tag=5 fails)
+        ep_in.read_queue.extend(
+            [
+                RuntimeError("data in stall"),
+                struct.pack("<4sIIB", CSW_SIGNATURE, 4, 0, 0x01),
+                b"BAD_SENSE_CSW",
+            ]
+        )
+        resp_fail = t.execute(b"\x12\x00\x00\x00\x08\x00", direction=DataDirection.IN, data_in_len=8)
+        assert resp_fail.status == 0x02
+        assert resp_fail.sense == b""
+
+        # Short CBW write & CBW write exception
+        orig_write = ep_out.write
+        ep_out.write = lambda data, timeout=None: 10  # type: ignore[method-assign]
+        with pytest.raises(TransportError, match="Short USB BOT CBW write"):
+            t.execute(b"\x00" * 6)
+
+        ep_out.write = lambda data, timeout=None: (_ for _ in ()).throw(RuntimeError("io err"))  # type: ignore[method-assign]
+        with pytest.raises(TransportError, match="CBW write failed"):
+            t.execute(b"\x00" * 6)
+        ep_out.write = orig_write  # type: ignore[method-assign]

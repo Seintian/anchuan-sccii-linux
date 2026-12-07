@@ -8,7 +8,7 @@ from anchuan_sccii.exceptions import TransportError
 from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse, ScsiTransport
 from anchuan_sccii.transport.linux_sgio import LinuxSgIoTransport
 from anchuan_sccii.transport.mock import MockScsiTransport, RecordedCommand
-from anchuan_sccii.transport.pyusb_bot import PyUsbBotTransport, parse_usb_uri
+from anchuan_sccii.transport.pyusb_bot import ParsedUsbUri, PyUsbBotTransport, parse_usb_uri
 from anchuan_sccii.transport.windows_sptd import WindowsSptdTransport
 
 
@@ -41,6 +41,7 @@ __all__ = [
     "DataDirection",
     "LinuxSgIoTransport",
     "MockScsiTransport",
+    "ParsedUsbUri",
     "PyUsbBotTransport",
     "RecordedCommand",
     "ScsiResponse",
