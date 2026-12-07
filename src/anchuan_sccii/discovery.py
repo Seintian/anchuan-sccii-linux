@@ -99,9 +99,11 @@ class AnchuanDeviceInfo:
         return lun is not None and lun.sg_device is None
 
     @property
-    def rescan_path(self) -> str:
-        """Sysfs SCSI host scan trigger path for post-unlock LUN 1 discovery."""
-        return f"/sys/class/scsi_host/{self.scsi_host}/scan"
+    def rescan_path(self) -> str | None:
+        """Sysfs SCSI host scan trigger path for post-unlock LUN 1 discovery (Linux only)."""
+        if self.scsi_host.startswith("host"):
+            return f"/sys/class/scsi_host/{self.scsi_host}/scan"
+        return None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -285,7 +287,7 @@ def _enumerate_windows_removable_drives() -> list[tuple[str, int]]:
     if length == 0:
         return []
 
-    raw = buf[:length]
+    raw = ctypes.wstring_at(buf, length)
     drives: list[tuple[str, int]] = []
     for root in raw.split("\x00"):
         if not root:
@@ -345,7 +347,7 @@ class WindowsDriveDiscovery:
                             fw_str = ""
 
                     haystack = f"{inq.vendor} {inq.product} {fw_str}".lower()
-                    if not any(tok in haystack for tok in _KNOWN_VENDOR_TOKENS) and not fw_str:
+                    if not any(tok in haystack for tok in _KNOWN_VENDOR_TOKENS):
                         continue
 
                     scsi_type = 5 if dtype == DRIVE_CDROM else inq.peripheral_device_type
@@ -375,6 +377,8 @@ class WindowsDriveDiscovery:
             except (AnchuanError, OSError):
                 continue
 
+        # Prioritize CD-ROM control LUN (scsi_type == 5 / lun == 2) first for auto-selection
+        devices.sort(key=lambda d: (0 if (d.control_lun and d.control_lun.lun == 2) else 1, d.usb_bus_id))
         return devices
 
 
@@ -404,12 +408,14 @@ class PyUsbDiscovery:
         except Exception:
             return []
 
+        disambiguate = len(found) > 1
         devices: list[AnchuanDeviceInfo] = []
         for idx, dev in enumerate(found):
             actual_pid = int(getattr(dev, "idProduct", 0))
             bus = getattr(dev, "bus", 0)
             addr = getattr(dev, "address", idx)
-            uri = f"usb://{vid_int:04x}:{actual_pid:04x}:{self._default_lun}"
+            suffix = f"@{bus}-{addr}" if disambiguate else ""
+            uri = f"usb://{vid_int:04x}:{actual_pid:04x}:{self._default_lun}{suffix}"
             lun_info = ScsiLunInfo(
                 scsi_id=f"usb:{bus}:{addr}:{self._default_lun}",
                 host="libusb",

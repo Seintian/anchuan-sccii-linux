@@ -40,11 +40,10 @@ class _FailingPhaseTransport(MockScsiTransport):
     def execute(
         self,
         cdb: bytes,
-        *,
         direction: DataDirection = DataDirection.NONE,
         data_out: bytes = b"",
         data_in_len: int = 0,
-        timeout_ms: int = 45_000,
+        timeout_ms: int | None = None,
     ) -> ScsiResponse:
         self._call_count += 1
         if self._call_count == self._fail_on_call:
@@ -64,10 +63,10 @@ def test_cos_validation_and_phase_errors() -> None:
     transport = MockScsiTransport()
     transport.open()
 
-    with pytest.raises(ProtocolError, match="1..65535"):
+    with pytest.raises(ProtocolError, match=r"1\.\.65535"):
         send_cos_cmd(transport, b"")
 
-    with pytest.raises(ProtocolError, match="2..65535"):
+    with pytest.raises(ProtocolError, match=r"2\.\.65535"):
         send_cos_cmd(transport, b"\x00\xa4\x04\x00", resp_len=1)
 
     with pytest.raises(ProtocolError, match="must not be empty"):
@@ -147,11 +146,10 @@ def test_session_empty_lun_and_transport_loss() -> None:
         def execute(
             self,
             cdb: bytes,
-            *,
             direction: DataDirection = DataDirection.NONE,
             data_out: bytes = b"",
             data_in_len: int = 0,
-            timeout_ms: int = 45_000,
+            timeout_ms: int | None = None,
         ) -> ScsiResponse:
             if cdb[:2] == b"\xfc\x02":
                 return ScsiResponse(status=0, data=b"", sense=b"")
@@ -192,6 +190,8 @@ def test_transport_factory_platform_selection() -> None:
     with patch.object(platform, "system", return_value="Windows"):
         t = create_platform_transport(r"\\.\E:")
         assert t.device_path == r"\\.\E:"
-    with patch.object(platform, "system", return_value="Darwin"):
-        with pytest.raises(TransportError, match="Unsupported OS"):
-            create_platform_transport("/dev/disk2")
+    with (
+        patch.object(platform, "system", return_value="Darwin"),
+        pytest.raises(TransportError, match="Unsupported OS"),
+    ):
+        create_platform_transport("/dev/disk2")

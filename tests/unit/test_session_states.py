@@ -110,7 +110,7 @@ def test_session_disconnect_fd_leak_safety_and_context_managers() -> None:
             direction: DataDirection = DataDirection.NONE,
             data_out: bytes = b"",
             data_in_len: int = 0,
-            timeout_ms: int = 45_000,
+            timeout_ms: int | None = None,
         ) -> ScsiResponse:
             if cdb[:2] == b"\xfb\x25":
                 return ScsiResponse(status=0x02, sense=b"\x70\x00\x05" + b"\x00" * 15)
@@ -189,3 +189,43 @@ def test_session_fast_handshake_timeout() -> None:
     t2 = _TimeoutSpyTransport()
     with DisconnectedDevice().connect(t2, handshake_timeout_ms=1_250):
         assert seen_timeouts == [1_250, 1_250]
+
+
+def test_ensure_unlocked_falls_back_to_vrf_auth_on_lun2_and_mock_rejects_redundant_unlock() -> None:
+    from anchuan_sccii.protocol.auth import CheckInSdAuthStrategy
+    from anchuan_sccii.protocol.cdb import build_unlock_disk
+    from anchuan_sccii.transport.base import DataDirection, ScsiResponse
+
+    class _NoSdStateMock(MockScsiTransport):
+        def execute(
+            self,
+            cdb: bytes,
+            direction: DataDirection = DataDirection.NONE,
+            data_out: bytes = b"",
+            data_in_len: int = 0,
+            timeout_ms: int | None = None,
+        ) -> ScsiResponse:
+            if cdb[:2] == b"\xfb\x44":  # GetSDState unsupported on LUN 2
+                return ScsiResponse(status=0x02, sense=b"\x70\x00\x09" + b"\x00" * 9 + b"\x01\x00" + b"\x00" * 4)
+            return super().execute(
+                cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
+            )
+
+    t = _NoSdStateMock(expected_password=b"pass")
+    conn = DisconnectedDevice().connect(t)
+    auth = conn.authenticate(CheckInSdAuthStrategy(password=b"pass", profile=conn.profile))
+    unlocked = auth.unlock_privdisk()
+    # CheckInSD(flag=0) must NOT send a redundant UnlockDisk (0xFB 0x42)
+    assert not any(rec.cdb[:2] == b"\xfb\x42" for rec in t.history)
+    # Direct redundant UnlockDisk on an already-unlocked mock must return vendor sense 0x090200
+    dup = t.execute(build_unlock_disk().cdb, direction=DataDirection.NONE)
+    assert dup.status == 0x02
+    assert dup.sense_code == 0x090200
+
+    # ensure_unlocked falls back to VrfAuth (0xF8 0xAA) when GetSDState returns 0x090100
+    unlocked.ensure_unlocked()
+    t.authenticated = False
+    with pytest.raises(SessionExpiredError):
+        unlocked.ensure_unlocked()
+    unlocked.force_disconnect()
+    assert not t.is_open

@@ -250,3 +250,50 @@ def test_discovery_sysfs_malformed_and_dangling(tmp_path: Path) -> None:
     assert len(devices) == 1
     assert devices[0].sg_module_loaded is True
     assert devices[0].luns[0].scsi_type == -1
+
+
+def test_windows_discovery_prioritizes_cdrom_control_lun_and_pyusb_disambiguates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import platform
+    import types
+
+    from anchuan_sccii import discovery
+    from anchuan_sccii.discovery import PyUsbDiscovery, WindowsDriveDiscovery
+    from anchuan_sccii.transport.mock import MockScsiTransport
+
+    # WindowsDriveDiscovery: LUN 0 removable (E:) returned before LUN 2 CD-ROM (F:)
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(
+        discovery,
+        "_enumerate_windows_removable_drives",
+        lambda: [("E", discovery.DRIVE_REMOVABLE), ("F", discovery.DRIVE_CDROM)],
+    )
+    monkeypatch.setattr(
+        discovery,
+        "WindowsSptdTransport",
+        lambda dev_path, default_timeout_ms=2000: MockScsiTransport(
+            device_path=dev_path,
+            vendor="ANCHUAN",
+            product="SCCII USB Key",
+            firmware_version="AisinoChip UDisk Ver0.3",
+            default_timeout_ms=default_timeout_ms,
+        ),
+    )
+    win_found = WindowsDriveDiscovery().discover(vid="abcd", pid=None)
+    assert len(win_found) == 2
+    assert win_found[0].control_device == r"\\.\F:"
+    assert win_found[0].rescan_path is None
+    assert win_found[1].control_device == r"\\.\E:"
+
+    # PyUsbDiscovery: multiple identical devices get @<bus>-<addr> disambiguation
+    fake_usb_core = types.SimpleNamespace(
+        find=lambda **_kw: [
+            types.SimpleNamespace(idVendor=0xABCD, idProduct=0x1000, bus=1, address=4),
+            types.SimpleNamespace(idVendor=0xABCD, idProduct=0x1000, bus=2, address=7),
+        ]
+    )
+    monkeypatch.setitem(sys.modules, "usb", types.SimpleNamespace(core=fake_usb_core))
+    monkeypatch.setitem(sys.modules, "usb.core", fake_usb_core)
+    multi = PyUsbDiscovery().discover(vid="abcd")
+    assert [d.control_device for d in multi] == ["usb://abcd:1000:2@1-4", "usb://abcd:1000:2@2-7"]

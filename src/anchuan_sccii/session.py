@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from types import TracebackType
+from typing import ClassVar
 
 from anchuan_sccii.exceptions import (
     AnchuanError,
@@ -26,7 +27,9 @@ from anchuan_sccii.exceptions import (
     SessionExpiredError,
     TransportError,
 )
-from anchuan_sccii.protocol.auth import AuthStrategy, DirectPasswordAuthStrategy
+from anchuan_sccii.profiles import DEFAULT_REGISTRY, DeviceProfile, DeviceProfileRegistry
+from anchuan_sccii.protocol.auth import AuthStrategy, CheckInSdAuthStrategy, DirectPasswordAuthStrategy
+from anchuan_sccii.protocol.biometric import verify_auth_status
 from anchuan_sccii.protocol.cdb import (
     FirmwareInfo,
     InquiryResponse,
@@ -112,6 +115,51 @@ def _run_vendor(transport: ScsiTransport, payload: bytes, *, flag: int = 0) -> b
         raise DeviceDisconnectedError(f"Device transport lost during ExecuteCmd: {exc}") from exc
 
 
+class _ActiveSessionMixin:
+    """Shared read-only and tunneling operations for active (connected) session states."""
+
+    __slots__ = ()
+
+    _state_name: ClassVar[str]
+    transport: ScsiTransport
+    _token: _SessionToken
+
+    def get_firmware_version(self) -> FirmwareInfo:
+        self._token.ensure_active(self._state_name)
+        resp = _run_cmd(self.transport, build_get_firmware_ver())
+        return parse_firmware_ver(resp.data)
+
+    def get_disk_lun(self) -> int:
+        self._token.ensure_active(self._state_name)
+        resp = _run_cmd(self.transport, build_get_disk_lun())
+        if not resp.data:
+            raise ProtocolError("Empty GetDiskLun response.")
+        return resp.data[0]
+
+    def get_disk_info_table(self) -> bytes:
+        self._token.ensure_active(self._state_name)
+        resp = _run_cmd(self.transport, build_get_disk_info_table())
+        return resp.data
+
+    def get_serial_number(self) -> bytes:
+        self._token.ensure_active(self._state_name)
+        resp = _run_cmd(self.transport, build_get_sn())
+        return resp.data
+
+    def get_sd_state(self) -> SecureDiskState:
+        self._token.ensure_active(self._state_name)
+        resp = _run_cmd(self.transport, build_get_sd_state())
+        return parse_sd_state(resp.data)
+
+    def send_cos(self, cmd: bytes | CosApdu, *, resp_len: int = 256) -> CosResponse:
+        self._token.ensure_active(self._state_name)
+        return _run_cos(self.transport, cmd, resp_len=resp_len)
+
+    def execute_vendor(self, payload: bytes, *, flag: int = 0) -> bytes:
+        self._token.ensure_active(self._state_name)
+        return _run_vendor(self.transport, payload, flag=flag)
+
+
 @dataclass(frozen=True, slots=True)
 class DisconnectedDevice:
     """Initial (or post-disconnect) state with no open hardware transport."""
@@ -124,6 +172,8 @@ class DisconnectedDevice:
         *,
         expected_vendor: str | None = None,
         handshake_timeout_ms: int = DEFAULT_HANDSHAKE_TIMEOUT_MS,
+        profile: DeviceProfile | None = None,
+        registry: DeviceProfileRegistry = DEFAULT_REGISTRY,
     ) -> ConnectedDevice:
         """Open transport, run fast TestReady + INQUIRY handshake, and return ConnectedDevice."""
         transport.open()
@@ -139,9 +189,11 @@ class DisconnectedDevice:
             transport.close()
             raise
 
+        resolved_profile = profile or registry.match(inquiry_vendor=inquiry.vendor)
         return ConnectedDevice(
             transport=transport,
             inquiry=inquiry,
+            profile=resolved_profile,
             _token=_SessionToken(),
         )
 
@@ -156,15 +208,18 @@ class DisconnectedDevice:
 
 
 @dataclass(frozen=True, slots=True)
-class ConnectedDevice:
+class ConnectedDevice(_ActiveSessionMixin):
     """Connected device after successful TestReady + INQUIRY handshake (unauthenticated)."""
+
+    _state_name: ClassVar[str] = "ConnectedDevice"
 
     transport: ScsiTransport
     inquiry: InquiryResponse
+    profile: DeviceProfile
     _token: _SessionToken = field(repr=False)
 
     def __enter__(self) -> ConnectedDevice:
-        self._token.ensure_active("ConnectedDevice")
+        self._token.ensure_active(self._state_name)
         return self
 
     def __exit__(
@@ -176,41 +231,6 @@ class ConnectedDevice:
         if self._token.active:
             self.disconnect()
 
-    def get_firmware_version(self) -> FirmwareInfo:
-        self._token.ensure_active("ConnectedDevice")
-        resp = _run_cmd(self.transport, build_get_firmware_ver())
-        return parse_firmware_ver(resp.data)
-
-    def get_disk_lun(self) -> int:
-        self._token.ensure_active("ConnectedDevice")
-        resp = _run_cmd(self.transport, build_get_disk_lun())
-        if not resp.data:
-            raise ProtocolError("Empty GetDiskLun response.")
-        return resp.data[0]
-
-    def get_disk_info_table(self) -> bytes:
-        self._token.ensure_active("ConnectedDevice")
-        resp = _run_cmd(self.transport, build_get_disk_info_table())
-        return resp.data
-
-    def get_serial_number(self) -> bytes:
-        self._token.ensure_active("ConnectedDevice")
-        resp = _run_cmd(self.transport, build_get_sn())
-        return resp.data
-
-    def get_sd_state(self) -> SecureDiskState:
-        self._token.ensure_active("ConnectedDevice")
-        resp = _run_cmd(self.transport, build_get_sd_state())
-        return parse_sd_state(resp.data)
-
-    def send_cos(self, cmd: bytes | CosApdu, *, resp_len: int = 256) -> CosResponse:
-        self._token.ensure_active("ConnectedDevice")
-        return _run_cos(self.transport, cmd, resp_len=resp_len)
-
-    def execute_vendor(self, payload: bytes, *, flag: int = 0) -> bytes:
-        self._token.ensure_active("ConnectedDevice")
-        return _run_vendor(self.transport, payload, flag=flag)
-
     def authenticate(
         self,
         credential: bytes | AuthStrategy,
@@ -219,7 +239,7 @@ class ConnectedDevice:
         verify_method: int | None = None,
     ) -> AuthenticatedDevice:
         """Authenticate using an `AuthStrategy` or raw password bytes (legacy direct verify)."""
-        self._token.ensure_active("ConnectedDevice")
+        self._token.ensure_active(self._state_name)
         strategy: AuthStrategy = (
             credential
             if isinstance(credential, AuthStrategy)
@@ -227,40 +247,51 @@ class ConnectedDevice:
         )
         strategy.authenticate(self.transport)
 
-        next_token = self._token.consume("ConnectedDevice")
+        already_unlocked = (
+            isinstance(strategy, CheckInSdAuthStrategy)
+            and strategy.effective_flag == 0
+            and self.profile.capabilities.checkin_unlocks_privdisk
+        )
+        next_token = self._token.consume(self._state_name)
         return AuthenticatedDevice(
             transport=self.transport,
             inquiry=self.inquiry,
+            profile=self.profile,
             is_admin=strategy.is_admin,
+            _privdisk_already_unlocked=already_unlocked,
             _token=next_token,
         )
 
     def unlock_privdisk(self) -> UnlockedPrivDisk:
-        self._token.ensure_active("ConnectedDevice")
+        self._token.ensure_active(self._state_name)
         raise InvalidDeviceStateError("Cannot unlock PrivDisk before authenticating; call authenticate() first.")
 
     def logout(self) -> ConnectedDevice:
-        self._token.ensure_active("ConnectedDevice")
+        self._token.ensure_active(self._state_name)
         raise InvalidDeviceStateError("Device is not authenticated or unlocked.")
 
     def disconnect(self) -> DisconnectedDevice:
-        self._token.consume("ConnectedDevice")
+        self._token.consume(self._state_name)
         path = self.transport.device_path
         self.transport.close()
         return DisconnectedDevice(device_path=path)
 
 
 @dataclass(frozen=True, slots=True)
-class AuthenticatedDevice:
+class AuthenticatedDevice(_ActiveSessionMixin):
     """Authenticated device ready to unlock PrivDisk or issue privileged commands."""
+
+    _state_name: ClassVar[str] = "AuthenticatedDevice"
 
     transport: ScsiTransport
     inquiry: InquiryResponse
+    profile: DeviceProfile
     is_admin: bool
     _token: _SessionToken = field(repr=False)
+    _privdisk_already_unlocked: bool = field(default=False, repr=False)
 
     def __enter__(self) -> AuthenticatedDevice:
-        self._token.ensure_active("AuthenticatedDevice")
+        self._token.ensure_active(self._state_name)
         return self
 
     def __exit__(
@@ -276,78 +307,46 @@ class AuthenticatedDevice:
                 if exc_type is None:
                     raise
 
-    def get_firmware_version(self) -> FirmwareInfo:
-        self._token.ensure_active("AuthenticatedDevice")
-        resp = _run_cmd(self.transport, build_get_firmware_ver())
-        return parse_firmware_ver(resp.data)
-
-    def get_disk_lun(self) -> int:
-        self._token.ensure_active("AuthenticatedDevice")
-        resp = _run_cmd(self.transport, build_get_disk_lun())
-        if not resp.data:
-            raise ProtocolError("Empty GetDiskLun response.")
-        return resp.data[0]
-
-    def get_disk_info_table(self) -> bytes:
-        self._token.ensure_active("AuthenticatedDevice")
-        resp = _run_cmd(self.transport, build_get_disk_info_table())
-        return resp.data
-
-    def get_serial_number(self) -> bytes:
-        self._token.ensure_active("AuthenticatedDevice")
-        resp = _run_cmd(self.transport, build_get_sn())
-        return resp.data
-
-    def get_sd_state(self) -> SecureDiskState:
-        self._token.ensure_active("AuthenticatedDevice")
-        resp = _run_cmd(self.transport, build_get_sd_state())
-        return parse_sd_state(resp.data)
-
-    def send_cos(self, cmd: bytes | CosApdu, *, resp_len: int = 256) -> CosResponse:
-        self._token.ensure_active("AuthenticatedDevice")
-        return _run_cos(self.transport, cmd, resp_len=resp_len)
-
-    def execute_vendor(self, payload: bytes, *, flag: int = 0) -> bytes:
-        self._token.ensure_active("AuthenticatedDevice")
-        return _run_vendor(self.transport, payload, flag=flag)
-
     def enable_hidden_disk(self) -> None:
-        self._token.ensure_active("AuthenticatedDevice")
+        self._token.ensure_active(self._state_name)
         _run_cmd(self.transport, build_enable_hidden_disk())
 
     def unlock_privdisk(self) -> UnlockedPrivDisk:
-        """Issue UnlockDisk (0xFB 0x42) and transition to UnlockedPrivDisk."""
-        self._token.ensure_active("AuthenticatedDevice")
-        _run_cmd(self.transport, build_unlock_disk())
-        next_token = self._token.consume("AuthenticatedDevice")
+        """Issue UnlockDisk (0xFB 0x42) unless CheckInSD(flag=0) already unlocked PrivDisk."""
+        self._token.ensure_active(self._state_name)
+        if not self._privdisk_already_unlocked:
+            _run_cmd(self.transport, build_unlock_disk())
+        next_token = self._token.consume(self._state_name)
         return UnlockedPrivDisk(
             transport=self.transport,
             inquiry=self.inquiry,
+            profile=self.profile,
             is_admin=self.is_admin,
             _token=next_token,
         )
 
     def logout(self) -> ConnectedDevice:
         """Issue LogoutSD (0xFB 0x25) and return to ConnectedDevice."""
-        self._token.ensure_active("AuthenticatedDevice")
+        self._token.ensure_active(self._state_name)
         _run_cmd(self.transport, build_logout_sd())
-        next_token = self._token.consume("AuthenticatedDevice")
+        next_token = self._token.consume(self._state_name)
         return ConnectedDevice(
             transport=self.transport,
             inquiry=self.inquiry,
+            profile=self.profile,
             _token=next_token,
         )
 
     def force_disconnect(self) -> DisconnectedDevice:
         """Close transport and return DisconnectedDevice without sending LogoutSD."""
-        self._token.consume("AuthenticatedDevice")
+        self._token.consume(self._state_name)
         path = self.transport.device_path
         self.transport.close()
         return DisconnectedDevice(device_path=path)
 
     def disconnect(self) -> DisconnectedDevice:
         """Issue LogoutSD (0xFB 0x25) and always close the underlying transport."""
-        self._token.ensure_active("AuthenticatedDevice")
+        self._token.ensure_active(self._state_name)
         path = self.transport.device_path
         try:
             _run_cmd(self.transport, build_logout_sd())
@@ -358,16 +357,19 @@ class AuthenticatedDevice:
 
 
 @dataclass(frozen=True, slots=True)
-class UnlockedPrivDisk:
+class UnlockedPrivDisk(_ActiveSessionMixin):
     """Active session with PrivDisk (LUN 1) unlocked."""
+
+    _state_name: ClassVar[str] = "UnlockedPrivDisk"
 
     transport: ScsiTransport
     inquiry: InquiryResponse
+    profile: DeviceProfile
     is_admin: bool
     _token: _SessionToken = field(repr=False)
 
     def __enter__(self) -> UnlockedPrivDisk:
-        self._token.ensure_active("UnlockedPrivDisk")
+        self._token.ensure_active(self._state_name)
         return self
 
     def __exit__(
@@ -383,42 +385,31 @@ class UnlockedPrivDisk:
                 if exc_type is None:
                     raise
 
-    def get_firmware_version(self) -> FirmwareInfo:
-        self._token.ensure_active("UnlockedPrivDisk")
-        resp = _run_cmd(self.transport, build_get_firmware_ver())
-        return parse_firmware_ver(resp.data)
-
-    def get_disk_lun(self) -> int:
-        self._token.ensure_active("UnlockedPrivDisk")
-        resp = _run_cmd(self.transport, build_get_disk_lun())
-        if not resp.data:
-            raise ProtocolError("Empty GetDiskLun response.")
-        return resp.data[0]
-
-    def get_disk_info_table(self) -> bytes:
-        self._token.ensure_active("UnlockedPrivDisk")
-        resp = _run_cmd(self.transport, build_get_disk_info_table())
-        return resp.data
-
-    def get_serial_number(self) -> bytes:
-        self._token.ensure_active("UnlockedPrivDisk")
-        resp = _run_cmd(self.transport, build_get_sn())
-        return resp.data
-
-    def get_sd_state(self) -> SecureDiskState:
-        self._token.ensure_active("UnlockedPrivDisk")
-        resp = _run_cmd(self.transport, build_get_sd_state())
-        return parse_sd_state(resp.data)
-
     def ensure_unlocked(self) -> None:
-        """Poll GetSDState (0xFB 0x44) to detect hardware idle auto-lock or USB disconnect.
+        """Verify PrivDisk remains unlocked, detecting hardware idle auto-lock or USB disconnect.
+
+        Probes `GetSDState` (`0xFB 0x44`) first; if the control LUN does not support `GetSDState`
+        (e.g. LUN 2 returning sense `0x052000` / `0x090100`), falls back to `VrfAuth` (`0xF8 0xAA`).
 
         Raises:
             SessionExpiredError: Hardware auto-locked PrivDisk after idle timeout.
             DeviceDisconnectedError: USB stick reset or disconnected unexpectedly.
         """
-        state = self.get_sd_state()
-        if not state.is_unlocked:
+        try:
+            state = self.get_sd_state()
+            unlocked = state.is_unlocked
+        except ScsiCommandError as exc:
+            if self.profile.capabilities.supports_get_sd_state_on_control_lun:
+                raise
+            try:
+                vrf = verify_auth_status(self.transport)
+            except TransportError as t_exc:
+                raise DeviceDisconnectedError(f"Device transport lost during VrfAuth fallback: {t_exc}") from t_exc
+            except ScsiCommandError:
+                raise exc from None
+            unlocked = vrf.ok
+
+        if not unlocked:
             raise SessionExpiredError(
                 "Hardware auto-locked PrivDisk after idle timeout; call downgrade_to_connected() "
                 "and re-authenticate (fingerprint or password)."
@@ -426,50 +417,44 @@ class UnlockedPrivDisk:
 
     def downgrade_to_connected(self) -> ConnectedDevice:
         """Transition back to ConnectedDevice after hardware auto-lock without sending LogoutSD."""
-        next_token = self._token.consume("UnlockedPrivDisk")
+        next_token = self._token.consume(self._state_name)
         return ConnectedDevice(
             transport=self.transport,
             inquiry=self.inquiry,
+            profile=self.profile,
             _token=next_token,
         )
 
     def force_disconnect(self) -> DisconnectedDevice:
         """Close transport and return DisconnectedDevice after an unexpected USB reset/disconnect."""
-        self._token.consume("UnlockedPrivDisk")
+        self._token.consume(self._state_name)
         path = self.transport.device_path
         self.transport.close()
         return DisconnectedDevice(device_path=path)
 
-    def send_cos(self, cmd: bytes | CosApdu, *, resp_len: int = 256) -> CosResponse:
-        self._token.ensure_active("UnlockedPrivDisk")
-        return _run_cos(self.transport, cmd, resp_len=resp_len)
-
-    def execute_vendor(self, payload: bytes, *, flag: int = 0) -> bytes:
-        self._token.ensure_active("UnlockedPrivDisk")
-        return _run_vendor(self.transport, payload, flag=flag)
-
     def enable_hidden_disk(self) -> None:
-        self._token.ensure_active("UnlockedPrivDisk")
+        self._token.ensure_active(self._state_name)
         _run_cmd(self.transport, build_enable_hidden_disk())
 
     def unlock_privdisk(self) -> UnlockedPrivDisk:
-        self._token.ensure_active("UnlockedPrivDisk")
+        self._token.ensure_active(self._state_name)
         raise InvalidDeviceStateError("PrivDisk is already unlocked.")
 
     def logout(self) -> ConnectedDevice:
         """Issue LogoutSD (0xFB 0x25) to lock PrivDisk and return to ConnectedDevice."""
-        self._token.ensure_active("UnlockedPrivDisk")
+        self._token.ensure_active(self._state_name)
         _run_cmd(self.transport, build_logout_sd())
-        next_token = self._token.consume("UnlockedPrivDisk")
+        next_token = self._token.consume(self._state_name)
         return ConnectedDevice(
             transport=self.transport,
             inquiry=self.inquiry,
+            profile=self.profile,
             _token=next_token,
         )
 
     def disconnect(self) -> DisconnectedDevice:
         """Issue LogoutSD (0xFB 0x25) and always close the underlying transport."""
-        self._token.ensure_active("UnlockedPrivDisk")
+        self._token.ensure_active(self._state_name)
         path = self.transport.device_path
         try:
             _run_cmd(self.transport, build_logout_sd())
