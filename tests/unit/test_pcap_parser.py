@@ -79,3 +79,12 @@ def test_pcap_parser_duplicate_tag_fifo_and_cursor_advance() -> None:
     assert txs[1].label == "VENDOR:GetSDState"
     assert txs[1].csw_status == 1
     assert txs[1].csw_residue == 4
+
+
+def test_parse_usbpcap_linear_time_without_csw() -> None:
+    # Regression test for O(N^2) scanning when USBS is absent across a large capture
+    cbw = _make_cbw(0x01, 1, 0x80, 2, b"\xfb\x44" + b"\x00" * 10)
+    stream = (cbw + b"\x00" * 64) * 500
+    txs = parse_usbpcap_bytes(stream, include_standard=False)
+    assert len(txs) == 500
+    assert all(tx.csw_offset is None for tx in txs)

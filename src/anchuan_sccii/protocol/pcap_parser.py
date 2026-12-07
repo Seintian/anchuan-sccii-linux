@@ -131,18 +131,28 @@ class ScsiTransaction:
 
 
 def parse_usbpcap_bytes(raw: bytes, *, include_standard: bool = False) -> list[ScsiTransaction]:
-    """Scan raw capture bytes for 31-byte USBC CBW and 13-byte USBS CSW frames."""
+    """Scan raw capture bytes for 31-byte USBC CBW and 13-byte USBS CSW frames in O(N) time."""
     pos = 0
     pending: dict[int, deque[int]] = {}  # tag -> FIFO queue of indices into transactions list
     transactions: list[ScsiTransaction] = []
 
-    while True:
-        idx_cbw = raw.find(CBW_SIGNATURE, pos)
-        idx_csw = raw.find(CSW_SIGNATURE, pos)
-        candidates = [i for i in (idx_cbw, idx_csw) if i != -1]
-        if not candidates:
+    idx_cbw = raw.find(CBW_SIGNATURE, 0)
+    idx_csw = raw.find(CSW_SIGNATURE, 0)
+
+    while idx_cbw != -1 or idx_csw != -1:
+        if idx_cbw != -1 and idx_cbw < pos:
+            idx_cbw = raw.find(CBW_SIGNATURE, pos)
+        if idx_csw != -1 and idx_csw < pos:
+            idx_csw = raw.find(CSW_SIGNATURE, pos)
+
+        if idx_cbw == -1 and idx_csw == -1:
             break
-        idx = min(candidates)
+        if idx_cbw == -1:
+            idx = idx_csw
+        elif idx_csw == -1:
+            idx = idx_cbw
+        else:
+            idx = idx_cbw if idx_cbw <= idx_csw else idx_csw
 
         if idx == idx_cbw and idx + CBW_SIZE <= len(raw):
             _sig, tag, xfer_len, flags, lun, cb_len = struct.unpack_from("<4sIIBBB", raw, idx)
