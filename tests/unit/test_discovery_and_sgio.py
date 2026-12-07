@@ -170,16 +170,11 @@ def test_discovery_dataclass_and_non_linux(monkeypatch: pytest.MonkeyPatch) -> N
     assert discover_linux_devices() == []
 
 
-def test_multi_pid_wildcard_windows_and_pyusb_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import platform
-    import sys
-    import types
+@_SKIP_WIN_SYSFS
+def test_linux_sysfs_multi_pid_wildcard(tmp_path: Path) -> None:
+    from anchuan_sccii.discovery import discover_devices
 
-    from anchuan_sccii import discovery
-    from anchuan_sccii.discovery import PyUsbDiscovery, WindowsDriveDiscovery, discover_devices
-    from anchuan_sccii.transport.mock import MockScsiTransport
-
-    # 1. Multi-PID wildcard (pid=None matches e.g. PID 0x2001 under VID 0xABCD)
+    # Multi-PID wildcard (pid=None matches e.g. PID 0x2001 under VID 0xABCD)
     sysfs = _build_fake_sysfs(tmp_path, with_sg=True)
     usb_dev = sysfs / "devices" / "pci0" / "usb1" / "1-4"
     (usb_dev / "idProduct").write_text("2001\n", encoding="utf-8")
@@ -190,7 +185,17 @@ def test_multi_pid_wildcard_windows_and_pyusb_discovery(tmp_path: Path, monkeypa
     assert discover_devices(sysfs_root=sysfs, vid="abcd", pid="1000") == []
     assert resolve_control_device("auto", sysfs_root=sysfs, vid="abcd", pid=None) == "/dev/sg2"
 
-    # 2. Mocked PyUsbDiscovery
+
+def test_windows_pyusb_and_macos_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    import platform
+    import sys
+    import types
+
+    from anchuan_sccii import discovery
+    from anchuan_sccii.discovery import PyUsbDiscovery, WindowsDriveDiscovery, discover_devices
+    from anchuan_sccii.transport.mock import MockScsiTransport
+
+    # 1. Mocked PyUsbDiscovery
     fake_usb_dev = types.SimpleNamespace(idVendor=0xABCD, idProduct=0x2001, bus=1, address=9)
     fake_usb_core = types.SimpleNamespace(find=lambda **_kw: [fake_usb_dev])
     fake_usb_pkg = types.ModuleType("usb")
