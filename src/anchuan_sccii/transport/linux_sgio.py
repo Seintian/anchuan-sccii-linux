@@ -5,8 +5,8 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+import sys
 from types import TracebackType
-from typing import Any
 
 from anchuan_sccii.exceptions import TransportError
 from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
@@ -63,6 +63,18 @@ class SgIoHdr(ctypes.Structure):
         ("duration", ctypes.c_uint32),
         ("info", ctypes.c_uint32),
     ]
+
+
+if sys.platform != "win32":
+
+    def _sg_ioctl(fd: int, hdr: SgIoHdr) -> None:
+        import fcntl
+
+        fcntl.ioctl(fd, SG_IO, hdr)
+else:
+
+    def _sg_ioctl(fd: int, hdr: SgIoHdr) -> None:
+        raise TransportError("LinuxSgIoTransport requires a POSIX environment with fcntl.")
 
 
 class LinuxSgIoTransport:
@@ -137,12 +149,6 @@ class LinuxSgIoTransport:
         if effective_timeout < 0:
             raise TransportError(f"Invalid timeout_ms: {effective_timeout} (must be >= 0).")
 
-        try:
-            import fcntl
-        except ImportError as exc:
-            raise TransportError("LinuxSgIoTransport requires a POSIX environment with fcntl.") from exc
-        fcntl_mod: Any = fcntl
-
         cmd_buf = ctypes.create_string_buffer(cdb, len(cdb))
         sense_buf = ctypes.create_string_buffer(SENSE_BUF_LEN)
 
@@ -171,7 +177,7 @@ class LinuxSgIoTransport:
         hdr.timeout = effective_timeout
 
         try:
-            fcntl_mod.ioctl(self._fd, SG_IO, hdr)
+            _sg_ioctl(self._fd, hdr)
         except OSError as exc:
             if exc.errno == errno.EPERM and not self._device_path.startswith("/dev/sg"):
                 raise TransportError(

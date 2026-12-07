@@ -298,3 +298,10 @@ def test_windows_discovery_prioritizes_cdrom_control_lun_and_pyusb_disambiguates
     monkeypatch.setitem(sys.modules, "usb.core", fake_usb_core)
     multi = PyUsbDiscovery().discover(vid="abcd")
     assert [d.control_device for d in multi] == ["usb://abcd:1000:2@1-4", "usb://abcd:1000:2@2-7"]
+
+    # Explicit PyUSB discovery surfaces backend/permission failures instead of silently returning []
+    broken_usb_core = types.SimpleNamespace(find=lambda **_kw: (_ for _ in ()).throw(RuntimeError("No backend")))
+    monkeypatch.setitem(sys.modules, "usb", types.SimpleNamespace(core=broken_usb_core))
+    monkeypatch.setitem(sys.modules, "usb.core", broken_usb_core)
+    with pytest.raises(TransportError, match="PyUSB device enumeration failed"):
+        PyUsbDiscovery().discover(vid="abcd")

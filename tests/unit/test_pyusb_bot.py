@@ -381,3 +381,12 @@ def test_pyusb_bot_validation_and_error_branches(monkeypatch: pytest.MonkeyPatch
         with pytest.raises(TransportError, match="CBW write failed"):
             t.execute(b"\x00" * 6)
         ep_out.write = orig_write  # type: ignore[method-assign]
+
+        # Fatal DATA IN errors (TimeoutError, ENODEV disconnect) must fail immediately, not be masked
+        ep_in.read_queue.append(TimeoutError("usb timeout"))
+        with pytest.raises(TransportError, match="DATA IN timed out"):
+            t.execute(b"\x12\x00\x00\x00\x08\x00", direction=DataDirection.IN, data_in_len=8)
+
+        ep_in.read_queue.append(OSError(19, "No such device"))
+        with pytest.raises(TransportError, match="DATA IN failed"):
+            t.execute(b"\x12\x00\x00\x00\x08\x00", direction=DataDirection.IN, data_in_len=8)

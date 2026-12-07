@@ -8,12 +8,16 @@ Linux, and Windows when `pyusb` (and a `libusb` backend) is installed.
 from __future__ import annotations
 
 import contextlib
+import errno
+import logging
 import struct
 from types import TracebackType
 from typing import Any, NamedTuple
 
 from anchuan_sccii.exceptions import TransportError
 from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
+
+_logger = logging.getLogger(__name__)
 
 CBW_SIGNATURE = b"USBC"
 CSW_SIGNATURE = b"USBS"
@@ -316,6 +320,14 @@ class PyUsbBotTransport:
             self._tag = 1
         return self._tag
 
+    def _raise_if_fatal_usb_error(self, exc: Exception, *, phase: str) -> None:
+        """Fail immediately on non-stall fatal USB errors (timeout, disconnect) instead of masking them."""
+        if isinstance(exc, TimeoutError) or type(exc).__name__ == "USBTimeoutError":
+            raise TransportError(f"USB BOT {phase} timed out on {self._device_path!r}: {exc}") from exc
+        err_no = getattr(exc, "errno", None)
+        if err_no in (errno.ETIMEDOUT, errno.ENODEV, errno.ENOENT):
+            raise TransportError(f"USB BOT {phase} failed on {self._device_path!r}: {exc}") from exc
+
     def _clear_halt(self, ep: Any) -> None:
         with contextlib.suppress(Exception):
             self._dev.clear_halt(ep.bEndpointAddress)
@@ -378,16 +390,21 @@ class PyUsbBotTransport:
             raise TransportError(f"USB BOT CBW write failed on {self._device_path!r}: {exc}") from exc
 
         received = b""
+        data_exc: Exception | None = None
         if direction == DataDirection.OUT and data_out:
             try:
                 self._ep_out.write(data_out, timeout=effective_timeout)
-            except Exception:
+            except Exception as exc:
+                self._raise_if_fatal_usb_error(exc, phase="DATA OUT")
+                data_exc = exc
                 self._clear_halt(self._ep_out)
         elif direction == DataDirection.IN and data_in_len > 0:
             try:
                 raw_in = self._ep_in.read(data_in_len, timeout=effective_timeout)
                 received = bytes(raw_in)
-            except Exception:
+            except Exception as exc:
+                self._raise_if_fatal_usb_error(exc, phase="DATA IN")
+                data_exc = exc
                 self._clear_halt(self._ep_in)
 
         try:
@@ -397,7 +414,8 @@ class PyUsbBotTransport:
             try:
                 raw_csw = bytes(self._ep_in.read(CSW_SIZE, timeout=effective_timeout))
             except Exception as exc:
-                raise TransportError(f"USB BOT CSW read failed on {self._device_path!r}: {exc}") from exc
+                cause = data_exc if data_exc is not None else exc
+                raise TransportError(f"USB BOT CSW read failed on {self._device_path!r}: {exc}") from cause
 
         if len(raw_csw) != CSW_SIZE:
             raise TransportError(f"Invalid USB BOT CSW length: expected {CSW_SIZE}, got {len(raw_csw)}.")
@@ -450,8 +468,8 @@ class PyUsbBotTransport:
                 )
                 if sense_status == CSW_STATUS_PASSED:
                     sense = sense_data
-            except TransportError:
-                pass
+            except TransportError as exc:
+                _logger.debug("Auto-sense REQUEST SENSE failed on %r: %s", self._device_path, exc)
 
         scsi_status = SCSI_STATUS_GOOD if csw_status == CSW_STATUS_PASSED else SCSI_STATUS_CHECK_CONDITION
         return ScsiResponse(status=scsi_status, data=received, sense=sense, residue=csw_residue)

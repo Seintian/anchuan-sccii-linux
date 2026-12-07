@@ -405,8 +405,10 @@ class PyUsbDiscovery:
 
         try:
             found = list(usb.core.find(**find_kwargs) or [])
-        except Exception:
-            return []
+        except Exception as exc:
+            raise TransportError(
+                f"PyUSB device enumeration failed (check libusb installation and USB permissions): {exc}"
+            ) from exc
 
         disambiguate = len(found) > 1
         devices: list[AnchuanDeviceInfo] = []
@@ -472,7 +474,10 @@ def discover_devices(
     if native or transport_mode == "native" or sysfs_root != Path("/sys"):
         return native
 
-    return PyUsbDiscovery().discover(vid=vid, pid=pid)
+    try:
+        return PyUsbDiscovery().discover(vid=vid, pid=pid)
+    except TransportError:
+        return []
 
 
 def resolve_control_device(

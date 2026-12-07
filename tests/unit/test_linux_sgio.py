@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import ctypes
-import sys
-import types
 
 import pytest
 
 from anchuan_sccii.exceptions import TransportError
+from anchuan_sccii.transport import linux_sgio
 from anchuan_sccii.transport.base import DataDirection
 from anchuan_sccii.transport.linux_sgio import (
     SG_DXFER_FROM_DEV,
@@ -65,8 +64,8 @@ def test_linux_sgio_execute_directions_and_errors(monkeypatch: pytest.MonkeyPatc
     """Test LinuxSgIoTransport.execute() with a mocked fcntl.ioctl on all platforms."""
     recorded: list[tuple[int, int, int, int]] = []
 
-    def fake_ioctl(fd: int, req: int, hdr: SgIoHdr) -> int:
-        recorded.append((fd, req, hdr.dxfer_direction, hdr.dxfer_len))
+    def fake_ioctl(fd: int, hdr: SgIoHdr) -> None:
+        recorded.append((fd, SG_IO, hdr.dxfer_direction, hdr.dxfer_len))
         assert hdr.interface_id == ord("S")
         if hdr.dxfer_direction == SG_DXFER_FROM_DEV and hdr.dxferp:
             # Write 4 bytes into dxferp and set resid = dxfer_len - 4
@@ -76,10 +75,8 @@ def test_linux_sgio_execute_directions_and_errors(monkeypatch: pytest.MonkeyPatc
         hdr.status = 0
         hdr.host_status = 0
         hdr.driver_status = 0
-        return 0
 
-    fake_fcntl = types.SimpleNamespace(ioctl=fake_ioctl)
-    monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
+    monkeypatch.setattr(linux_sgio, "_sg_ioctl", fake_ioctl)
 
     t = LinuxSgIoTransport("/dev/sg2")
     t._fd = 42  # Bypass os.open on non-Linux hosts
@@ -103,34 +100,31 @@ def test_linux_sgio_execute_directions_and_errors(monkeypatch: pytest.MonkeyPatc
     assert recorded[-1] == (42, SG_IO, SG_DXFER_NONE, 0)
 
     # Host adapter error (e.g. DID_NO_CONNECT = 0x01) must raise TransportError
-    def fake_ioctl_host_err(fd: int, req: int, hdr: SgIoHdr) -> int:
+    def fake_ioctl_host_err(_fd: int, hdr: SgIoHdr) -> None:
         hdr.host_status = 0x0001
-        return 0
 
-    monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(ioctl=fake_ioctl_host_err))
+    monkeypatch.setattr(linux_sgio, "_sg_ioctl", fake_ioctl_host_err)
     with pytest.raises(TransportError, match="host_status=0x0001"):
         t.execute(b"\x00" * 6, direction=DataDirection.NONE)
 
     # Driver error (non-DRIVER_SENSE) must raise TransportError
-    def fake_ioctl_driver_err(fd: int, req: int, hdr: SgIoHdr) -> int:
+    def fake_ioctl_driver_err(_fd: int, hdr: SgIoHdr) -> None:
         hdr.driver_status = 0x0004
-        return 0
 
-    monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(ioctl=fake_ioctl_driver_err))
+    monkeypatch.setattr(linux_sgio, "_sg_ioctl", fake_ioctl_driver_err)
     with pytest.raises(TransportError, match="driver_status=0x0004"):
         t.execute(b"\x00" * 6, direction=DataDirection.NONE)
 
     # DRIVER_SENSE (0x08) with Check Condition (0x02) must return populated sense without raising
-    def fake_ioctl_driver_sense(fd: int, req: int, hdr: SgIoHdr) -> int:
+    def fake_ioctl_driver_sense(_fd: int, hdr: SgIoHdr) -> None:
         hdr.status = 0x02
         hdr.driver_status = 0x08
         hdr.sb_len_wr = 18
         sbuf = (ctypes.c_char * 18).from_address(hdr.sbp)
         sense_payload = bytes([0x70, 0x00, 0x05]) + b"\x00" * 9 + bytes([0x24, 0x00]) + b"\x00" * 4
         ctypes.memmove(sbuf, sense_payload, len(sense_payload))
-        return 0
 
-    monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(ioctl=fake_ioctl_driver_sense))
+    monkeypatch.setattr(linux_sgio, "_sg_ioctl", fake_ioctl_driver_sense)
     resp_sense = t.execute(b"\xfb\x21" + b"\x00" * 10, direction=DataDirection.NONE)
     assert resp_sense.status == 0x02
     assert resp_sense.ok is False
@@ -176,12 +170,10 @@ def test_linux_sgio_open_validation_and_error_paths(monkeypatch: pytest.MonkeyPa
     closed_fds: list[int] = []
     monkeypatch.setattr(os, "open", lambda _p, _f: 55)
     monkeypatch.setattr(os, "close", lambda fd: closed_fds.append(fd))
-    monkeypatch.setitem(
-        sys.modules,
-        "fcntl",
-        types.SimpleNamespace(
-            ioctl=lambda _fd, _req, _hdr: (_ for _ in ()).throw(OSError(errno.ENODEV, "No such device"))
-        ),
+    monkeypatch.setattr(
+        linux_sgio,
+        "_sg_ioctl",
+        lambda _fd, _hdr: (_ for _ in ()).throw(OSError(errno.ENODEV, "No such device")),
     )
 
     with LinuxSgIoTransport("/dev/sg2") as t_ctx:
