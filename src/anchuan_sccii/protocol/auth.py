@@ -9,8 +9,9 @@ Provides pluggable authentication strategies matching the recovered vendor flows
 
 from __future__ import annotations
 
+import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol, runtime_checkable
 
 from anchuan_sccii.exceptions import (
@@ -65,7 +66,7 @@ class CheckInSdAuthStrategy:
     4. `CheckInSD(proof, flag=...)` (`0xFB 0x22`, 512 B OUT)
     """
 
-    password: bytes
+    password: bytes = field(repr=False)
     max_len: int = 0x80
     flag: int | None = None
     des_word_endian: Literal["little", "big"] | None = None
@@ -119,7 +120,7 @@ class CheckInSdAuthStrategy:
 class DirectPasswordAuthStrategy:
     """Direct sector-padded password verification (`0xFB 0x21` / `0xFB 0x40`)."""
 
-    password: bytes
+    password: bytes = field(repr=False)
     is_admin: bool = False
     verify_method: int | None = None
 
@@ -152,8 +153,8 @@ class BiometricAuthStrategy:
     set_mode: bool = True
 
     def __post_init__(self) -> None:
-        if self.interval_s < 0:
-            raise ProtocolError(f"Biometric poll interval must be >= 0, got {self.interval_s}")
+        if not math.isfinite(self.interval_s) or self.interval_s < 0:
+            raise ProtocolError(f"Biometric poll interval must be a finite number >= 0, got {self.interval_s}")
 
     @property
     def name(self) -> str:

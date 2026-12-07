@@ -143,9 +143,14 @@ def test_auth_strategy_edge_cases_and_error_mapping() -> None:
     assert CheckInSdAuthStrategy(password=b"pw").is_admin is False
     assert BiometricAuthStrategy().is_admin is False
 
-    # Negative interval_s rejected at construction
-    with pytest.raises(ProtocolError, match="poll interval"):
-        BiometricAuthStrategy(interval_s=-0.1)
+    # Passwords must never leak into repr()
+    assert "supersecret" not in repr(CheckInSdAuthStrategy(password=b"supersecret"))
+    assert "supersecret" not in repr(DirectPasswordAuthStrategy(password=b"supersecret"))
+
+    # Negative and non-finite interval_s rejected at construction
+    for bad_interval in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ProtocolError, match="poll interval"):
+            BiometricAuthStrategy(interval_s=bad_interval)
 
     # DirectPasswordAuthStrategy uses extended=False for VERIFY_MODE_PASSWORD (0x5A)
     t = MockScsiTransport(expected_password=b"secret123")
