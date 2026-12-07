@@ -44,13 +44,13 @@ stateDiagram-v2
     ConnectedDevice --> DisconnectedDevice : disconnect()
     AuthenticatedDevice --> UnlockedPrivDisk : unlock_privdisk()
     AuthenticatedDevice --> DisconnectedDevice : disconnect() / force_disconnect()
-    UnlockedPrivDisk --> ConnectedDevice : lock_privdisk() / SessionExpiredError
+    UnlockedPrivDisk --> ConnectedDevice : logout() / downgrade_to_connected()
     UnlockedPrivDisk --> DisconnectedDevice : disconnect() / force_disconnect() / DeviceDisconnectedError
 ```
 
-- **Linearity Enforcement:** Each state instance tracks an internal `_consumed` flag. Any transition (`connect`, `authenticate`, `unlock_privdisk`, `lock_privdisk`, `disconnect`, `force_disconnect`) marks the source state consumed; subsequent operations on a consumed state raise `InvalidStateTransitionError`.
+- **Linearity Enforcement:** Each state instance holds a linear `_token` (`_SessionToken`). Any transition (`connect`, `authenticate`, `unlock_privdisk`, `logout`, `downgrade_to_connected`, `disconnect`, `force_disconnect`) consumes the source token; subsequent operations on a superseded state raise `InvalidDeviceStateError`.
 - **Resource Lifetime Invariants:** `AuthenticatedDevice.disconnect()` and `UnlockedPrivDisk.disconnect()` execute `try ... finally` blocks that guarantee `self.transport.close()` is invoked even when `LogoutSD` (`0xFB 0x25`) fails due to hardware disconnect or bus reset. All transports and session states implement Python context manager semantics (`__enter__` / `__exit__`) to prevent file-descriptor leaks.
-- **Hardware Auto-Lock Downgrade:** `UnlockedPrivDisk.ensure_unlocked()` probes live session state and distinguishes between hardware idle auto-lock (`SessionExpiredError`, downgrading cleanly to `ConnectedDevice`) and physical/firmware USB disconnect (`DeviceDisconnectedError`, downgrading to `DisconnectedDevice`).
+- **Hardware Auto-Lock Detection:** `UnlockedPrivDisk.ensure_unlocked()` probes `GetSDState` (`0xFB 0x44`) and, when the control LUN does not support `GetSDState` (e.g. LUN 2 returning `0x052000` / `0x090100`), falls back to `VrfAuth` (`0xF8 0xAA`). It raises `SessionExpiredError` on idle auto-lock (caller invokes `downgrade_to_connected()` to re-authenticate) or `DeviceDisconnectedError` on USB disconnect (caller invokes `force_disconnect()`).
 
 ### 1.2 Three-Axis Strategy Pattern
 
@@ -81,9 +81,10 @@ To support the broader Aisino / Anchuan hardware family without hardcoding singl
 - **`DeviceProfile`:** Associates `profile_id`, `manufacturer`, `model_name`, `vid`, optional `pid` (`None` = manufacturer wildcard), `firmware_prefixes`, `inquiry_vendors`, and `capabilities`.
 - **Built-In Profiles & Resolution Precedence (`DEFAULT_REGISTRY.match(...)`):**
   1. Exact `(vid, pid)` match — e.g., `AISINO_SCCII_V1` (`0xABCD:0x1000`, firmware prefix `"AisinoChip"`).
-  2. Firmware prefix match across registered profiles.
+  2. Firmware prefix match across registered profiles (preferring matching `vid` and specific `pid`).
   3. VID-only manufacturer wildcard match — `AISINO_FAMILY_GENERIC` (`vid=0xABCD`, `pid=None`), enabling out-of-the-box interoperability with other Aisino / Anchuan USB keys sharing VID `0xABCD`.
-  4. Fallback to `AISINO_FAMILY_GENERIC` for unrecognized custom `--vid`/`--pid` combinations.
+  4. Case-insensitive SCSI `INQUIRY` vendor string match (`inquiry_vendors`).
+  5. Fallback to `AISINO_FAMILY_GENERIC` for unrecognized custom `--vid`/`--pid` combinations.
 
 ---
 
@@ -96,7 +97,7 @@ To support the broader Aisino / Anchuan hardware family without hardcoding singl
 | **Python Runtime** | `>= 3.11` (tested on `3.11`, `3.12`, `3.13`) | Core package has **zero mandatory third-party runtime dependencies** (pure-Python FIPS 46-3 DES/3DES, `ctypes`/`fcntl` transports, `struct` BOT parser). |
 | **Package Manager** | `uv` (recommended) or PEP 517 (`hatchling`) | Editable install: `uv sync --all-extras && uv tool install --editable .` |
 | **Optional `usb` Extra** | `pyusb >= 1.2.1` + system `libusb-1.0` | Required only for `PyUsbBotTransport` (`--transport usb` or `usb://<vid>:<pid>[:<lun>]`) and `PyUsbDiscovery` (macOS / universal fallback). Install via `uv sync --extra usb`. |
-| **Development Extra** | `pytest >= 8.0`, `pytest-cov >= 5.0`, `ruff >= 0.8.0` | Unit, integration, and E2E suites plus static linting and formatting verification. |
+| **Development Extra** | `mypy >= 1.13`, `pytest >= 8.0`, `pytest-cov >= 5.0`, `ruff >= 0.8.0` | Unit, integration, and E2E suites plus strict static typing (`mypy`), linting, and formatting verification across Linux, Windows, and macOS CI. |
 
 ### 2.2 Operating System & Driver Matrix
 
@@ -155,7 +156,7 @@ All protocol layers are grounded in static x86 disassembly of `DEVICEIO.dll`, `C
 | Exit Code | Condition |
 |---:|---|
 | `0` | Operation succeeded (probe OK, device(s) discovered, fingerprint matched, PrivDisk unlocked/locked). |
-| `1` | Domain failure (`AnchuanError` hierarchy: `TransportError`, `ProtocolError`, `AuthenticationError`, `InvalidStateTransitionError`, `SessionExpiredError`, `DeviceDisconnectedError`), `OSError`, unexpected `Exception` (clean diagnostic message on `stderr`, no raw traceback), poll timeout (`finger detect --poll` / `finger enroll --poll`), or negative verification result. |
+| `1` | Domain failure (`AnchuanError` hierarchy: `TransportError`, `ProtocolError`, `AuthenticationError`, `InvalidDeviceStateError`, `SessionExpiredError`, `DeviceDisconnectedError`), `OSError`, unexpected `Exception` (clean diagnostic message on `stderr`, no raw traceback), poll timeout (`finger detect --poll` / `finger enroll --poll`), or negative verification result. |
 | `2` | Invalid CLI arguments (`argparse`). |
 | `130` | Operator interruption (`KeyboardInterrupt` / `SIGINT`). |
 

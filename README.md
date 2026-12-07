@@ -17,7 +17,7 @@ This project provides an open-source, cross-platform userspace control plane and
 | **Cryptographic Auth (`CheckInSD`)** | **Complete** (`CalcTransKey` + FIPS 46-3 3DES-EDE-ECB) | Zero-dependency pure-Python implementation verified against NIST FIPS 46-3 known-answer vectors and `MockScsiTransport` proof checks. |
 | **Cross-Platform Transport & Discovery** | **Linux, Windows, macOS (`pyusb`)** | Verified unprivileged on Linux kernel 7.3 (`/dev/sg3`, `AisinoChip UDisk Ver0.3.9.5_8064_ofilm`, `0.2–0.4 ms` per SCSI command, `~110 ms` end-to-end `probe auto`). Supports Linux `SG_IO`, Windows 32/64-bit `SPTD`, and cross-platform `PyUsbBotTransport` (`usb://<vid>:<pid>[:<lun>]`) with multi-PID manufacturer discovery (all PIDs under VID `0xABCD` or custom `--vid`/`--pid`). |
 | **Session Pipeline & Design Patterns** | **Production-Grade** | Linear **Type-State Pipeline** (`DisconnectedDevice` → `ConnectedDevice` → `AuthenticatedDevice` → `UnlockedPrivDisk`), **3-Axis Strategy Pattern** (`ScsiTransport`, `AuthStrategy`, `DiscoveryStrategy`), and **`DeviceProfileRegistry`** (`AISINO_SCCII_V1` + wildcard `AISINO_FAMILY_GENERIC`). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). |
-| **Automated Quality Assurance** | **Verified in CI (Python 3.11–3.13)** | Unit, integration, and E2E suites verified via `pytest --cov=anchuan_sccii`, `ruff check`, and `ruff format --check` in GitHub Actions. |
+| **Automated Quality Assurance** | **Verified in CI (Linux, Windows, macOS; Python 3.11–3.13)** | Unit, integration, and E2E suites verified via `pytest --cov=anchuan_sccii --cov-fail-under=90`, `mypy --strict`, `ruff check`, `ruff format --check`, and `uv build` in GitHub Actions. |
 
 ---
 
@@ -84,8 +84,9 @@ All functionality is exposed through the `anchuan-ctl` CLI. Refer to **[docs/CLI
 |---|---|
 | `anchuan-ctl discover [--vid HEX] [--pid HEX] [--transport auto\|native\|usb] [--json]` | Enumerates attached Aisino / Anchuan USB keys across all PIDs under VID `0xABCD` (or custom `--vid`/`--pid`), maps LUNs, verifies `sg` driver availability, and identifies the control device. |
 | `anchuan-ctl probe <device\|auto> [--vid HEX] [--pid HEX] [--transport auto\|native\|usb] [--timeout SEC] [--mock] [--json]` | Executes a read-only hardware probe (`INQUIRY`, firmware version, LUN, serial number, sensor occupancy, and auth status). |
-| `anchuan-ctl finger <action> <device\|auto> [...]` | Controls the biometric subsystem: `detect`, `auth-status`, `verify`, `list`, `enroll-state`, `info`, `enroll` (6-press workflow), and `delete`. Supports `--vid`, `--pid`, `--transport`, and `--timeout`. |
-| `anchuan-ctl unlock <device\|auto> [--method checkin\|password\|finger] [--timeout SEC] [--json] [...]` | Authenticates via `CheckInSD` (3DES challenge-response), direct password (`--admin` supported), or fingerprint polling, then unlocks PrivDisk (`0xFB 0x42`). |
+| `anchuan-ctl finger <action> <device\|auto> [...]` | Controls the biometric subsystem: `detect`, `auth-status`, `verify`, `list`, `enroll-state`, `info`, `enroll` (6-press workflow), `rename`, and `delete`. Supports `--vid`, `--pid`, `--transport`, and `--timeout`. |
+| `anchuan-ctl unlock <device\|auto> [--method checkin\|password\|finger] [--password-stdin] [--timeout SEC] [--json] [...]` | Authenticates via `CheckInSD` (3DES challenge-response), direct password (`--admin` supported), or fingerprint polling, then unlocks PrivDisk (`0xFB 0x42` when required). |
+| `anchuan-ctl set-password <device\|auto> [--password-stdin] [--timeout SEC] [--mock] [--json]` | Updates the device password via `SetPassword` (`0xFB 0x23`) using hidden interactive confirmation or `--password-stdin`. |
 | `anchuan-ctl lock <device\|auto> [--timeout SEC] [--mock] [--json]` | Issues `LogoutSD` (`0xFB 0x25`) to immediately lock PrivDisk back to `0 B`. |
 | `anchuan-ctl parse-capture <file.pcapng> [--all] [--json]` | Decodes USB Mass Storage BOT CBW/CSW transactions from USBPcap captures, highlighting vendor SCSI opcodes by default. |
 | `anchuan-ctl spec [--json]` | Prints the recovered hardware profile and vendor SCSI opcode summary. |
@@ -105,10 +106,11 @@ uv sync --all-extras
 # Install `anchuan-ctl` globally in editable mode
 uv tool install --editable .
 
-# Execute static analysis, formatting check, and full test suite
+# Execute static analysis, formatting check, strict typing, and full test suite
 uv run ruff format --check .
 uv run ruff check .
-uv run pytest -v --cov=anchuan_sccii
+uv run mypy src tests
+uv run pytest -v --cov=anchuan_sccii --cov-fail-under=90
 ```
 
 For permanent non-root Linux setup (`modprobe sg`, `/etc/modules-load.d/sg.conf`, `udev/70-anchuan-sccii.rules`, and `udisksctl` mounting), consult **[docs/LINUX_QUICKSTART.md](docs/LINUX_QUICKSTART.md)**. For the full design, platform support matrix, and hardware quirk analysis, consult **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
@@ -119,4 +121,4 @@ For permanent non-root Linux setup (`modprobe sg`, `/etc/modules-load.d/sg.conf`
 
 - `captures/` and `vendor/` are **gitignored**. Raw USB packet captures (which may contain biometric templates, credentials, or private disk sectors) and proprietary vendor binaries must never be committed to version control.
 - This project implements interoperability with the device's documented authentication and management protocols; it does not weaken or bypass hardware cryptographic controls.
-- For portable software-layer authenticated encryption of sensitive directories stored within PrivDisk, see the companion project **`privvault`** (`../privvault`).
+- Licensed under **GNU GPL v3.0 or later** ([LICENSE](LICENSE)). Raw fingerprint image capture (`0xF8 0x0D`/`0x0E`) is intentionally kept library-only (not exposed in the CLI) in alignment with ISO/IEC 24745 and NIST SP 800-63B biometric privacy guidelines.

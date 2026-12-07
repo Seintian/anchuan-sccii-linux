@@ -130,7 +130,7 @@ For the complete specification of all CLI subcommands, multi-device `--vid`/`--p
 For defense-in-depth software encryption of directories stored on PrivDisk (e.g., `protected/`):
 
 ```bash
-uv tool install --editable ../privvault
+# Assuming your chosen companion encryption tool (e.g., privvault) is installed:
 privvault status /run/media/$USER/<PRIVDISK_LABEL>/protected
 privvault decrypt /run/media/$USER/<PRIVDISK_LABEL>/protected
 ```

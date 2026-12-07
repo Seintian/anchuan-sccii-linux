@@ -141,12 +141,13 @@ anchuan-ctl finger <action> <device|auto>
 | `info` | `0xFF` (`GetModuleInfo`), `0x0B` (`GetModuleConfig`) | `0x00` | Retrieves variable-length biometric module identification metadata and the 64-byte module configuration block (`field1_16b`, `field2_8b`, `field3_8b`, `field4_32b`). |
 | `enroll` | `0x07` (`EnrollFingerStep` × 6), `0x08` (`EnrollFingerCommit`) | `0x57` (`'W'`) | Executes the full 6-press biometric template acquisition workflow (`step = 1..6`), optionally waiting for finger placement before each press (`--poll`), then commits the template to slot `--finger-id` with `--user-id`, `--role`, and `--name`. |
 | `delete` | `0x06` (`DeleteFinger`) | `0x57` (`'W'`) | Permanently removes the enrolled fingerprint template at slot `--finger-id` for `--user-id`. |
+| `rename` | `0x05` (`UpdateFingerInfo`) | `0x00` | Updates the role and UTF-8 label (`--name`) of an enrolled fingerprint slot (`--finger-id`, `--user-id`). |
 
 #### Positional Operands & Options
 
 | Operand / Option | Kind / Default | Applicable Actions | Valid Values & Placeholder Semantics | Description |
 |---|---|---|---|---|
-| `<action>` | positional (required) | — | `detect` \| `auth-status` \| `verify` \| `list` \| `enroll-state` \| `info` \| `enroll` \| `delete` | Biometric operation to execute. |
+| `<action>` | positional (required) | — | `detect` \| `auth-status` \| `verify` \| `list` \| `enroll-state` \| `info` \| `enroll` \| `delete` \| `rename` | Biometric operation to execute. |
 | `<device\|auto>` | positional (required) | all | `auto` (Linux `sysfs` auto-discovery), `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, or placeholder with `--mock` | Target SCSI device node. On Linux, `auto` automatically selects LUN 2's `/dev/sgX` node (or `/dev/srX` fallback). |
 | `--mock` | flag (`false`) | all | boolean switch | Execute against `MockScsiTransport`. |
 | `--json` | flag (`false`) | all | boolean switch | Emit structured JSON output. |
@@ -170,6 +171,7 @@ anchuan-ctl finger <action> <device|auto>
 | `info` | `{"module_info": str, "module_info_hex": str, "config_status": "0x..", "field1_hex": str, "field2_hex": str, "field3_hex": str, "field4_hex": str}`. |
 | `enroll` | `{"enrolled": bool, "finger_id": int, "role": int, "name": str, "commit_status": "0x..", "steps": [{"step": int, "ok": bool, "status": "0x.."}, ...]}` (emitted on commit or step failure). |
 | `delete` | `{"deleted": bool, "finger_id": int, "status": "0x.."}`. |
+| `rename` | `{"updated": bool, "finger_id": int, "role": int, "name": str, "status": "0x.."}`. |
 
 #### Representative Examples
 
@@ -192,7 +194,7 @@ Authenticates the session via a selectable **Strategy Pattern** (`AuthStrategy`)
 ```text
 anchuan-ctl unlock <device|auto>
     [--method {checkin,password,finger}]
-    [--password SECRET] [--admin]
+    [--password-stdin] [--admin]
     [--poll] [--max-polls N] [--interval SECONDS]
     [--vid HEX] [--pid HEX] [--transport {auto,native,usb}] [--timeout SECONDS]
     [--mock] [--json]
@@ -202,8 +204,8 @@ anchuan-ctl unlock <device|auto>
 |---|---|---|---|
 | `<device\|auto>` | positional (required) | `auto` (Linux `sysfs` auto-discovery), `/dev/sgX`, `/dev/srX`, `\\.\E:`, `\\.\PHYSICALDRIVE<n>`, or placeholder with `--mock` | Target SCSI device node. |
 | `--method` | `str` (`checkin`) | `checkin` \| `password` \| `finger` | Selects the authentication strategy (see table below). When `--admin` is specified alongside the default `checkin`, the CLI automatically selects `password` (`VerifyAdminPassword`). |
-| `--password SECRET` | `str` (`None`) | UTF-8 string (ignored for `--method finger`) | Credential for `checkin` or `password` methods. If omitted, prompts securely via `getpass.getpass()` without terminal echo. |
-| `--admin` | flag (`false`) | boolean switch | Authenticate with administrator privileges (`VerifyAdminPassword`, `0xFB 0x40`). Ignored when `--method finger` is explicitly selected. |
+| `--password-stdin` | flag (`false`) | boolean switch (ignored for `--method finger`) | Reads a single-line password from `stdin` (CWE-214 safe; prevents secret exposure in `ps` / shell history). If omitted, prompts interactively via `getpass.getpass()` without terminal echo. |
+| `--admin` | flag (`false`) | boolean switch | Authenticate with administrator privileges (`VerifyAdminPassword`, `0xFB 0x40`). Cannot be combined with `--method finger`. |
 | `--poll` | flag (`false`) | boolean switch (`--method finger` only) | Poll `DetectFinger` before calling `VerifyFinger`. |
 | `--max-polls N` | `int` (`20`) | positive integer `N >= 1` (`--method finger --poll`) | Maximum poll iterations when `--poll` is enabled. |
 | `--interval SECONDS` | `float` (`0.25`) | non-negative float `SECONDS >= 0.0` (`--method finger --poll`) | Delay in seconds between poll attempts. |
@@ -214,7 +216,20 @@ anchuan-ctl unlock <device|auto>
 
 | `--method` | Strategy Class | Wire Protocol Sequence |
 |---|---|---|
-| `checkin` *(default)* | `CheckInSdAuthStrategy` | `SetVerifyMethod(0x5A)` (`0xFB 0x13`) → `GetDataKey` (`0xFB 0x26`, 512 B IN) → `CalcTransKey` (iterative SHA-256) + 3-key 3DES-EDE-ECB proof → `CheckInSD` (`0xFB 0x22`, 512 B OUT) → `UnlockDisk` (`0xFB 0x42`). |
+| `checkin` *(default)* | `CheckInSdAuthStrategy` | `SetVerifyMethod(0x5A)` (`0xFB 0x13`) → `GetDataKey` (`0xFB 0x26`, 512 B IN) → `CalcTransKey` (iterative SHA-256) + 3-key 3DES-EDE-ECB proof → `CheckInSD` (`0xFB 0x22`, 512 B OUT, `flag=0` unlocks PrivDisk in a single step without a redundant `0xFB 0x42`). |
+
+---
+
+### 2.4b `set-password` — Update Device Password (`SetPassword`)
+
+Updates the device password via `SetPassword` (`0xFB 0x23`). Reads the new password interactively with hidden confirmation (`getpass`) or from `stdin` via `--password-stdin` (CWE-214 safe).
+
+```text
+anchuan-ctl set-password <device|auto>
+    [--password-stdin]
+    [--vid HEX] [--pid HEX] [--transport {auto,native,usb}] [--timeout SECONDS]
+    [--mock] [--json]
+```
 | `password` | `DirectPasswordAuthStrategy` | Sector-padded `VerifyPassword` (`0xFB 0x21`) or `VerifyAdminPassword` (`0xFB 0x40`, with `--admin`) → `UnlockDisk` (`0xFB 0x42`). |
 | `finger` | `BiometricAuthStrategy` | `SetVerifyMethod_ex(0xA5)` (`0xFB 0x13 0x55`) → optional `DetectFinger` polling (`0xF8 0x02`) → `VerifyFinger` (`0xF8 0x03`) → `UnlockDisk` (`0xFB 0x42`). |
 
