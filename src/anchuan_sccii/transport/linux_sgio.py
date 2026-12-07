@@ -6,6 +6,7 @@ import ctypes
 import errno
 import os
 from types import TracebackType
+from typing import Any
 
 from anchuan_sccii.exceptions import TransportError
 from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
@@ -143,6 +144,7 @@ class LinuxSgIoTransport:
             import fcntl
         except ImportError as exc:
             raise TransportError("LinuxSgIoTransport requires a POSIX environment with fcntl.") from exc
+        fcntl_mod: Any = fcntl
 
         cmd_buf = ctypes.create_string_buffer(cdb, len(cdb))
         sense_buf = ctypes.create_string_buffer(SENSE_BUF_LEN)
@@ -172,7 +174,7 @@ class LinuxSgIoTransport:
         hdr.timeout = effective_timeout
 
         try:
-            fcntl.ioctl(self._fd, SG_IO, hdr)
+            fcntl_mod.ioctl(self._fd, SG_IO, hdr)
         except OSError as exc:
             if exc.errno == errno.EPERM and not self._device_path.startswith("/dev/sg"):
                 raise TransportError(

@@ -123,7 +123,8 @@ def test_linux_sgio_open_erofs_fallback(monkeypatch: pytest.MonkeyPatch) -> None
     transport.open()
     assert transport.is_open is True
     assert len(calls) == 2
-    assert (calls[1][1] & os.O_ACCMODE) == os.O_RDONLY
+    o_accmode: int = getattr(os, "O_ACCMODE", 0x3)
+    assert (calls[1][1] & o_accmode) == os.O_RDONLY
     transport.close()
     assert closed == [42]
     assert transport.is_open is False
