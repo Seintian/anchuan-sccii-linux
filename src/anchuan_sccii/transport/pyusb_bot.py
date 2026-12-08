@@ -78,8 +78,6 @@ def parse_usb_uri(uri: str) -> ParsedUsbUri:
             address = int(loc_parts[1], 10)
         except ValueError as exc:
             raise TransportError(f"Invalid bus-address integers in USB URI {uri!r}: {loc!r}") from exc
-        if bus < 0 or address < 0:
-            raise TransportError(f"Bus and address must be non-negative in USB URI {uri!r}.")
 
     parts = body.split(":")
     if len(parts) not in (2, 3):

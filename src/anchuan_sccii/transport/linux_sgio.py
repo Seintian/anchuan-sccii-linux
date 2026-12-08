@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import importlib
 import os
-import sys
 from types import TracebackType
 
 from anchuan_sccii.exceptions import TransportError
@@ -65,16 +65,12 @@ class SgIoHdr(ctypes.Structure):
     ]
 
 
-if sys.platform != "win32":
-
-    def _sg_ioctl(fd: int, hdr: SgIoHdr) -> None:
-        import fcntl
-
-        fcntl.ioctl(fd, SG_IO, hdr)
-else:
-
-    def _sg_ioctl(fd: int, hdr: SgIoHdr) -> None:
-        raise TransportError("LinuxSgIoTransport requires a POSIX environment with fcntl.")
+def _sg_ioctl(fd: int, hdr: SgIoHdr) -> None:
+    try:
+        fcntl_mod = importlib.import_module("fcntl")
+    except ImportError as exc:
+        raise TransportError("LinuxSgIoTransport requires a POSIX environment with fcntl.") from exc
+    fcntl_mod.ioctl(fd, SG_IO, hdr)
 
 
 class LinuxSgIoTransport:
