@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     name: Lint, Typecheck & Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -14,22 +21,25 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
       - name: Set up Python
         run: uv python install ${{ matrix.python-version }}
 
+      - name: Verify lockfile is up to date
+        run: uv lock --check
+
       - name: Sync dependencies
-        run: uv sync --all-extras --python ${{ matrix.python-version }}
+        run: uv sync --all-extras --locked --python ${{ matrix.python-version }}
 
       - name: Ruff lint check
         run: uv run --python ${{ matrix.python-version }} ruff check .
@@ -38,11 +48,26 @@ jobs:
         run: uv run --python ${{ matrix.python-version }} ruff format --check .
 
       - name: Mypy static type check
-        run: uv run --python ${{ matrix.python-version }} mypy src tests
+        run: uv run --python ${{ matrix.python-version }} mypy src tests tools
 
       - name: Run pytest with coverage gate
-        run: uv run --python ${{ matrix.python-version }} pytest -v --cov=anchuan_sccii --cov-fail-under=90
+        run: uv run --python ${{ matrix.python-version }} pytest -v --cov=anchuan_sccii --cov-fail-under=100
 
       - name: Verify package build
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
         run: uv build
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    needs: [verify]
+    if: always()
+    steps:
+      - name: Verify all matrix jobs succeeded
+        env:
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: |
+          if [ "$VERIFY_RESULT" != "success" ]; then
+            echo "Matrix job 'verify' finished with result: $VERIFY_RESULT" >&2
+            exit 1
+          fi

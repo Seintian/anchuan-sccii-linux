@@ -1,0 +1,62 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  dependabot:
+    name: Evaluate & Auto-Merge Dependabot PR
+    runs-on: ubuntu-latest
+    # Strictly gate execution to Dependabot pull requests only.
+    # Never check out untrusted PR code in pull_request_target workflows.
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]'
+
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3.1.0
+        with:
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Write metadata summary
+        env:
+          PACKAGE_ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
+          DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
+          DEPENDENCY_TYPE: ${{ steps.metadata.outputs.dependency-type }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          ALERT_STATE: ${{ steps.metadata.outputs.alert-state }}
+        run: |
+          {
+            echo "### Dependabot PR Metadata"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Ecosystem | \`${PACKAGE_ECOSYSTEM}\` |"
+            echo "| Dependencies | \`${DEPENDENCY_NAMES}\` |"
+            echo "| Dependency Type | \`${DEPENDENCY_TYPE}\` |"
+            echo "| Update Type | \`${UPDATE_TYPE}\` |"
+            echo "| Alert State | \`${ALERT_STATE:-none}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Approve and enable auto-merge for minor/patch updates
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr review "$PR_URL" --approve
+          gh pr merge --auto --squash "$PR_URL"
+
+      - name: Require manual review for major updates
+        if: steps.metadata.outputs.update-type == 'version-update:semver-major'
+        run: |
+          echo "Major version update detected; skipping auto-merge so a maintainer can review breaking changes." >> "$GITHUB_STEP_SUMMARY"
