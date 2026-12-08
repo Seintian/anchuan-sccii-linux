@@ -211,3 +211,10 @@ def test_windows_sptd_execute_directions_residue_sense_and_errors(monkeypatch: p
         pytest.raises(TransportError, match=r"DeviceIoControl.*WinError 31"),
     ):
         t_fail.execute(b"\x00" * 6)
+
+    # Negative default_timeout_ms and idempotent close when unopened
+    with pytest.raises(TransportError, match="Invalid default_timeout_ms"):
+        WindowsSptdTransport(r"\\.\E:", default_timeout_ms=-1)
+    t_unopened = WindowsSptdTransport(r"\\.\E:")
+    t_unopened.close()
+    assert not t_unopened.is_open

@@ -84,3 +84,162 @@ def test_cli_probe_transport_error_exit_code(capsys: pytest.CaptureFixture[str])
         rc = main(["probe", "/dev/sg99"])
     assert rc == 1
     assert "No such device" in capsys.readouterr().err
+
+
+def test_cli_remaining_edge_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import getpass
+    import platform
+    import runpy
+    import time
+
+    from anchuan_sccii import cli
+    from anchuan_sccii.discovery import AnchuanDeviceInfo, ScsiLunInfo
+    from anchuan_sccii.exceptions import ProtocolError
+    from anchuan_sccii.protocol.biometric import ExecuteExtResponse
+    from anchuan_sccii.transport.base import DataDirection, ScsiResponse
+    from anchuan_sccii.transport.mock import MockScsiTransport
+
+    # 1. _read_secret: empty stdin, empty getpass, and matching confirmed getpass
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n"))
+    with pytest.raises(ProtocolError, match="stdin must not be empty"):
+        cli._read_secret(from_stdin=True, prompt="pw: ")
+
+    monkeypatch.setattr(getpass, "getpass", lambda _prompt: "")
+    with pytest.raises(ProtocolError, match="must not be empty"):
+        cli._read_secret(from_stdin=False, prompt="pw: ")
+
+    answers = iter(["secret123", "secret123", "secret123"])
+    monkeypatch.setattr(getpass, "getpass", lambda _prompt: next(answers))
+    assert cli._read_secret(from_stdin=False, prompt="pw: ", confirm=True) == b"secret123"
+    assert cli._read_secret(from_stdin=False, prompt="pw: ", confirm=False) == b"secret123"
+
+    # 2. discover text output when needs_sg_module is False
+    lun = ScsiLunInfo("1:0:0:2", "host1", 2, 5, "cdrom-control", "ANCHUAN", "SCCII", "/dev/sr0", "/dev/sg2")
+    dev = AnchuanDeviceInfo("1-4", "abcd", "1000", "host1", (lun,), sg_module_loaded=True)
+    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: [dev])
+    assert main(["discover"]) == 0
+    out = capsys.readouterr().out
+    assert "SG Driver      : LOADED" in out
+    assert "Action Needed" not in out
+
+    # 3. probe when GetSDState and GetSN return Check Condition -> SDState UNSUPPORTED
+    class _NoSdSnMock(MockScsiTransport):
+        def execute(
+            self,
+            cdb: bytes,
+            direction: DataDirection = DataDirection.NONE,
+            data_out: bytes = b"",
+            data_in_len: int = 0,
+            timeout_ms: int | None = None,
+        ) -> ScsiResponse:
+            if cdb[:2] in (b"\xfb\x44", b"\xfc\x04"):
+                return ScsiResponse(status=0x02, sense=b"\x70\x00\x05" + b"\x00" * 9 + b"\x20\x00" + b"\x00" * 4)
+            return super().execute(
+                cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
+            )
+
+    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: _NoSdSnMock())
+    assert main(["probe", "/dev/sg2", "--mock"]) == 0
+    probe_out = capsys.readouterr().out
+    assert "SDState   : UNSUPPORTED" in probe_out
+
+    # 4. finger enroll: poll timeout (text mode, with sleep) and step failure (text + JSON)
+    absent_mock = MockScsiTransport()
+    absent_mock.finger_present = False
+    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: absent_mock)
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleep_calls.append(s))
+    assert main(["finger", "enroll", "/dev/sg2", "--mock", "--poll", "--max-polls", "2", "--interval", "0"]) == 1
+    assert sleep_calls == [0.0]
+    assert "Timed out waiting for finger" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: MockScsiTransport())
+    monkeypatch.setattr(
+        cli,
+        "enroll_finger_step",
+        lambda _t, _u, _s: ExecuteExtResponse(status=0x01, payload=b"", raw_frame=b"\x01"),
+    )
+    assert main(["finger", "enroll", "/dev/sg2", "--mock"]) == 1
+    assert "FAILED" in capsys.readouterr().out
+    assert main(["finger", "enroll", "/dev/sg2", "--mock", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["enrolled"] is False
+
+    # 5. unlock: Linux non-mock rescan tip + exception when transport is already closed
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli, "resolve_control_device", lambda dev, **_kw: dev)
+    monkeypatch.setattr(
+        cli,
+        "create_platform_transport",
+        lambda dev, **_kw: MockScsiTransport(device_path=dev, expected_password=b"secret123"),
+    )
+    monkeypatch.setattr(cli, "_open_transport", cli._open_transport)
+    # Restore real _open_transport by importing fresh reference via patch below
+    with patch("anchuan_sccii.cli._open_transport", return_value=MockScsiTransport(expected_password=b"secret123")):
+        monkeypatch.setattr(sys, "stdin", io.StringIO("secret123\n"))
+        assert main(["unlock", "/dev/sg2", "--password-stdin"]) == 0
+        assert "scsi_host" in capsys.readouterr().out
+
+    class _DropAndCloseOnAuthTransport(MockScsiTransport):
+        def execute(
+            self,
+            cdb: bytes,
+            direction: DataDirection = DataDirection.NONE,
+            data_out: bytes = b"",
+            data_in_len: int = 0,
+            timeout_ms: int | None = None,
+        ) -> ScsiResponse:
+            if cdb[0] == 0xFB:
+                self.close()
+                raise TransportError("usb dropped and closed")
+            return super().execute(
+                cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
+            )
+
+    with patch("anchuan_sccii.cli._open_transport", return_value=_DropAndCloseOnAuthTransport()):
+        monkeypatch.setattr(sys, "stdin", io.StringIO("secret123\n"))
+        assert main(["unlock", "/dev/sg2", "--mock", "--password-stdin"]) == 1
+        assert "usb dropped and closed" in capsys.readouterr().err
+
+    # 6. set-password text output
+    with patch("anchuan_sccii.cli._open_transport", return_value=MockScsiTransport()):
+        monkeypatch.setattr(sys, "stdin", io.StringIO("newpass123\n"))
+        assert main(["set-password", "/dev/sg2", "--mock", "--password-stdin"]) == 0
+        assert "Device password updated" in capsys.readouterr().out
+
+    # 7. lock text output when LogoutSD fails
+    class _FailLogoutMock(MockScsiTransport):
+        def execute(
+            self,
+            cdb: bytes,
+            direction: DataDirection = DataDirection.NONE,
+            data_out: bytes = b"",
+            data_in_len: int = 0,
+            timeout_ms: int | None = None,
+        ) -> ScsiResponse:
+            if cdb[:2] == b"\xfb\x25":
+                return ScsiResponse(status=0x02)
+            return super().execute(
+                cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
+            )
+
+    with patch("anchuan_sccii.cli._open_transport", return_value=_FailLogoutMock()):
+        assert main(["lock", "/dev/sg2", "--mock"]) == 1
+        assert "LogoutSD failed" in capsys.readouterr().err
+
+    # 8. parse-capture text output with CBW lacking matching CSW
+    cap_no_csw = tmp_path / "no_csw.pcapng"
+    cap_no_csw.write_bytes(_make_cbw(0x55, 2, 1, 0x80, b"\xfb\x44" + b"\x00" * 10))
+    assert main(["parse-capture", str(cap_no_csw)]) == 0
+    no_csw_out = capsys.readouterr().out
+    assert "GetSDState" in no_csw_out
+    assert "[CSW" not in no_csw_out
+
+    # 9. Module entrypoint (`if __name__ == "__main__":`)
+    monkeypatch.setattr(sys, "argv", ["anchuan-ctl", "spec"])
+    assert cli.__file__ is not None
+    with pytest.raises(SystemExit) as exc_info:
+        runpy.run_path(cli.__file__, run_name="__main__")
+    assert exc_info.value.code == 0
+    _ = capsys.readouterr()

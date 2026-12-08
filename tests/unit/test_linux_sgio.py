@@ -178,8 +178,37 @@ def test_linux_sgio_open_validation_and_error_paths(monkeypatch: pytest.MonkeyPa
 
     with LinuxSgIoTransport("/dev/sg2") as t_ctx:
         t_ctx.open()  # idempotent
-        assert t_ctx.is_open is True
+        assert t_ctx.device_path == "/dev/sg2"
+        assert bool(t_ctx.is_open) is True
         with pytest.raises(TransportError, match="SG_IO ioctl failed on '/dev/sg2'"):
             t_ctx.execute(b"\x00" * 6)
     assert closed_fds == [55]
-    assert t_ctx.is_open is False
+    assert bool(t_ctx.is_open) is False
+    t_ctx.close()  # idempotent when already closed
+
+    # Negative default_timeout_ms validation
+    with pytest.raises(TransportError, match="Invalid default_timeout_ms"):
+        LinuxSgIoTransport("/dev/sg2", default_timeout_ms=-1)
+
+
+def test_sg_ioctl_platform_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+    import types
+
+    hdr = SgIoHdr()
+    # Missing fcntl raises actionable TransportError
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda _name: (_ for _ in ()).throw(ImportError("No module named 'fcntl'")),
+    )
+    with pytest.raises(TransportError, match="POSIX environment"):
+        linux_sgio._sg_ioctl(10, hdr)
+
+    # POSIX path delegates to fcntl.ioctl(fd, SG_IO, hdr)
+    calls: list[tuple[int, int, SgIoHdr]] = []
+    fake_fcntl = types.ModuleType("fcntl")
+    fake_fcntl.ioctl = lambda fd, req, h: calls.append((fd, req, h))  # type: ignore[attr-defined]
+    monkeypatch.setattr(importlib, "import_module", lambda _name: fake_fcntl)
+    linux_sgio._sg_ioctl(10, hdr)
+    assert calls == [(10, SG_IO, hdr)]

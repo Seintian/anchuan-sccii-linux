@@ -390,3 +390,118 @@ def test_pyusb_bot_validation_and_error_branches(monkeypatch: pytest.MonkeyPatch
         ep_in.read_queue.append(OSError(19, "No such device"))
         with pytest.raises(TransportError, match="DATA IN failed"):
             t.execute(b"\x12\x00\x00\x00\x08\x00", direction=DataDirection.IN, data_in_len=8)
+
+
+def test_pyusb_bot_remaining_edge_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+    import sys
+
+    from anchuan_sccii.transport.pyusb_bot import _import_pyusb
+
+    # 1. _import_pyusb real import + ImportError path
+    fake_usb_core = types.ModuleType("usb.core")
+    fake_usb_util = types.ModuleType("usb.util")
+    fake_usb = types.ModuleType("usb")
+    fake_usb.core = fake_usb_core  # type: ignore[attr-defined]
+    fake_usb.util = fake_usb_util  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "usb", fake_usb)
+    monkeypatch.setitem(sys.modules, "usb.core", fake_usb_core)
+    monkeypatch.setitem(sys.modules, "usb.util", fake_usb_util)
+    assert _import_pyusb() == (fake_usb_core, fake_usb_util)
+
+    monkeypatch.delitem(sys.modules, "usb", raising=False)
+    monkeypatch.delitem(sys.modules, "usb.core", raising=False)
+    monkeypatch.delitem(sys.modules, "usb.util", raising=False)
+    real_import = builtins.__import__
+
+    def _block_usb(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "usb" or name.startswith("usb."):
+            raise ImportError("missing pyusb")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_usb)
+    with pytest.raises(TransportError, match="requires the optional 'pyusb'"):
+        _import_pyusb()
+    monkeypatch.setattr(builtins, "__import__", real_import)
+
+    # 2. close() when not open, _bulk_only_reset when unopened / missing endpoints
+    t_unopened = PyUsbBotTransport(0xABCD, 0x1000)
+    t_unopened.close()
+    t_unopened._bulk_only_reset(1000)
+
+    # 3. open() with is_kernel_driver_active raising NotImplementedError + generic exception cleanup
+    ep_out = _FakeEndpoint(0x02, 0x02)
+    ep_in = _FakeEndpoint(0x81, 0x02)
+    intf = _FakeInterface(0, [ep_out, ep_in])
+    dev = _FakeUsbDevice(intf)
+    monkeypatch.setattr(dev, "is_kernel_driver_active", lambda _n: (_ for _ in ()).throw(NotImplementedError("win")))
+    usb_core, usb_util, _state = _make_fake_pyusb(dev)
+    monkeypatch.setattr("anchuan_sccii.transport.pyusb_bot._import_pyusb", lambda: (usb_core, usb_util))
+
+    t = PyUsbBotTransport(0xABCD, 0x1000)
+    t.open()
+    assert t._detached_kernel_driver is False
+
+    # DATA_OUT non-fatal stall recovery (clears halt and reads CSW)
+    orig_write = ep_out.write
+    call_n = {"n": 0}
+
+    def _stall_on_data_out(data: bytes, timeout: int | None = None) -> int:
+        call_n["n"] += 1
+        if call_n["n"] == 2:
+            raise RuntimeError("ep stall")
+        return orig_write(data, timeout=timeout)
+
+    ep_out.write = _stall_on_data_out  # type: ignore[method-assign]
+    ep_in.read_queue.append(struct.pack("<4sIIB", CSW_SIGNATURE, 1, 0, 0x00))
+    resp_out_stall = t.execute(b"\xf8" + b"\x00" * 11, direction=DataDirection.OUT, data_out=b"DATA")
+    assert resp_out_stall.ok
+    assert 0x02 in dev.halted_cleared
+    ep_out.write = orig_write  # type: ignore[method-assign]
+
+    # Auto-sense returning non-zero CSW status leaves sense empty (tag=2 fails, sense tag=3 returns CSW status=1)
+    ep_in.read_queue.extend(
+        [
+            struct.pack("<4sIIB", CSW_SIGNATURE, 2, 0, 0x01),
+            b"\x00" * 18,
+            struct.pack("<4sIIB", CSW_SIGNATURE, 3, 0, 0x01),
+        ]
+    )
+    resp_bad_sense = t.execute(b"\x00" * 6, direction=DataDirection.NONE)
+    assert resp_bad_sense.status == 0x02
+    assert resp_bad_sense.sense == b""
+
+    # _bulk_only_reset with None endpoints
+    saved_in, saved_out = t._ep_in, t._ep_out
+    t._ep_in = None
+    t._ep_out = None
+    t._bulk_only_reset(500)
+    t._ep_in, t._ep_out = saved_in, saved_out
+
+    # close() suppressing TransportError when _import_pyusb fails
+    monkeypatch.setattr(
+        "anchuan_sccii.transport.pyusb_bot._import_pyusb",
+        lambda: (_ for _ in ()).throw(TransportError("gone")),
+    )
+    t.close()
+    assert not t.is_open
+
+    # open() generic exception triggers _cleanup_dev(intf_num=None) and wraps in TransportError
+    dev_err = _FakeUsbDevice(intf)
+    dev_err.get_active_configuration = lambda: (_ for _ in ()).throw(RuntimeError("cfg boom"))  # type: ignore[method-assign]
+    dev_err.set_configuration = lambda: (_ for _ in ()).throw(RuntimeError("set_cfg boom"))  # type: ignore[attr-defined]
+    usb_core2, usb_util2, state2 = _make_fake_pyusb(dev_err)
+    monkeypatch.setattr("anchuan_sccii.transport.pyusb_bot._import_pyusb", lambda: (usb_core2, usb_util2))
+    with pytest.raises(TransportError, match="Failed to open PyUSB BOT device"):
+        PyUsbBotTransport(0xABCD, 0x1000).open()
+    assert state2["disposed"] == 1
+    assert state2["released"] == 0
+
+    # open() with is_kernel_driver_active returning False (does not detach or reattach)
+    dev_no_detach = _FakeUsbDevice(intf)
+    monkeypatch.setattr(dev_no_detach, "is_kernel_driver_active", lambda _n: False)
+    usb_core3, usb_util3, _ = _make_fake_pyusb(dev_no_detach)
+    monkeypatch.setattr("anchuan_sccii.transport.pyusb_bot._import_pyusb", lambda: (usb_core3, usb_util3))
+    with PyUsbBotTransport(0xABCD, 0x1000) as t3:
+        assert t3._detached_kernel_driver is False
+    assert dev_no_detach.attached == []

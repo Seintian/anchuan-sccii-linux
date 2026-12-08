@@ -55,6 +55,12 @@ def test_registry_matching_precedence_and_custom_registration() -> None:
     # 2. Firmware prefix match (case-insensitive)
     assert reg.match(firmware="aisinov2-fw-1.0") == custom_v2
     assert reg.match(vid=0xABCD, firmware="AisinoChip UDisk Ver0.3") == AISINO_SCCII_V1
+    # Firmware matches generic VID profile when no specific PID matches
+    assert reg.match(vid=0xABCD, firmware="Anchuan-Generic-FW") == AISINO_FAMILY_GENERIC
+    # Firmware matches a profile whose VID differs from requested vid -> falls back to fw_matches[0]
+    assert reg.match(vid=0x9999, firmware="AisinoV2-Custom") == custom_v2
+    # Empty registry / no inquiry_vendor fallback
+    assert DeviceProfileRegistry().match() == AISINO_FAMILY_GENERIC
 
     # 3. Manufacturer VID wildcard match (unknown PID under VID 0xABCD)
     assert reg.match(vid=0xABCD, pid=0x9999) == AISINO_FAMILY_GENERIC

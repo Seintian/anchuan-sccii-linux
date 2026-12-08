@@ -206,3 +206,35 @@ def test_auth_strategy_edge_cases_and_error_mapping() -> None:
     with pytest.raises(DeviceDisconnectedError, match="USB unplugged"):
         c_drop.authenticate(BiometricAuthStrategy(poll=False, set_mode=False))
     c_drop.disconnect()
+
+    # CheckInSdAuthStrategy rejects invalid des_word_endian at construction
+    with pytest.raises(ProtocolError, match="des_word_endian"):
+        CheckInSdAuthStrategy(password=b"pw", des_word_endian="middle")  # type: ignore[arg-type]
+
+    # BiometricAuthStrategy re-raises DeviceDisconnectedError directly without re-wrapping
+    class _AlreadyDisconnectedBioTransport(MockScsiTransport):
+        def execute(
+            self,
+            cdb: bytes,
+            direction: DataDirection = DataDirection.NONE,
+            data_out: bytes = b"",
+            data_in_len: int = 0,
+            timeout_ms: int | None = None,
+        ) -> ScsiResponse:
+            if cdb[0] == 0xF8:
+                raise DeviceDisconnectedError("already gone")
+            return super().execute(
+                cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
+            )
+
+    t_gone = _AlreadyDisconnectedBioTransport()
+    c_gone = DisconnectedDevice().connect(t_gone)
+    with pytest.raises(DeviceDisconnectedError, match="already gone"):
+        c_gone.authenticate(BiometricAuthStrategy(poll=False, set_mode=False))
+    c_gone.disconnect()
+
+    # ScsiCommandError.sense_code packs (sense_key, asc, ascq) into 24-bit integer
+    from anchuan_sccii.exceptions import ScsiCommandError
+
+    err = ScsiCommandError("fail", sense_key=0x05, asc=0x24, ascq=0x01)
+    assert err.sense_code == 0x052401
