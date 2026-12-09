@@ -14,8 +14,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: Lint, Lockfile & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.14
+
+      - name: Verify lockfile is up to date
+        run: uv lock --check
+
+      - name: Sync dependencies
+        run: uv sync --all-extras --locked --python 3.14
+
+      - name: Ruff lint check
+        run: uv run --python 3.14 ruff check .
+
+      - name: Ruff format check
+        run: uv run --python 3.14 ruff format --check .
+
+      - name: Verify package build
+        run: uv build
+
   verify:
-    name: Lint, Typecheck & Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    name: Typecheck & Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -36,27 +67,14 @@ jobs:
       - name: Set up Python
         run: uv python install ${{ matrix.python-version }}
 
-      - name: Verify lockfile is up to date
-        run: uv lock --check
-
       - name: Sync dependencies
         run: uv sync --all-extras --locked --python ${{ matrix.python-version }}
-
-      - name: Ruff lint check
-        run: uv run --python ${{ matrix.python-version }} ruff check .
-
-      - name: Ruff format check
-        run: uv run --python ${{ matrix.python-version }} ruff format --check .
 
       - name: Mypy static type check
         run: uv run --python ${{ matrix.python-version }} mypy src tests tools
 
       - name: Run pytest with coverage gate
         run: uv run --python ${{ matrix.python-version }} pytest -v --cov=anchuan_sccii --cov-fail-under=100
-
-      - name: Verify package build
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
-        run: uv build
 
   dependency-review:
     name: Dependency Review
@@ -80,14 +98,19 @@ jobs:
     name: CI Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [verify, dependency-review]
+    needs: [lint, verify, dependency-review]
     if: always()
     steps:
       - name: Verify all required jobs succeeded
         env:
+          LINT_RESULT: ${{ needs.lint.result }}
           VERIFY_RESULT: ${{ needs.verify.result }}
           DEP_REVIEW_RESULT: ${{ needs.dependency-review.result }}
         run: |
+          if [ "$LINT_RESULT" != "success" ]; then
+            echo "Job 'lint' finished with result: $LINT_RESULT" >&2
+            exit 1
+          fi
           if [ "$VERIFY_RESULT" != "success" ]; then
             echo "Matrix job 'verify' finished with result: $VERIFY_RESULT" >&2
             exit 1
