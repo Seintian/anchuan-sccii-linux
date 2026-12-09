@@ -17,6 +17,7 @@ jobs:
   verify:
     name: Lint, Typecheck & Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -57,17 +58,41 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
         run: uv build
 
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run GitHub Dependency Review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
+          show-patched-versions: true
+          show-openssf-scorecard: true
+          warn-on-openssf-scorecard-level: 5
+          retry-on-snapshot-warnings: true
+
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
-    needs: [verify]
+    timeout-minutes: 5
+    needs: [verify, dependency-review]
     if: always()
     steps:
-      - name: Verify all matrix jobs succeeded
+      - name: Verify all required jobs succeeded
         env:
           VERIFY_RESULT: ${{ needs.verify.result }}
+          DEP_REVIEW_RESULT: ${{ needs.dependency-review.result }}
         run: |
           if [ "$VERIFY_RESULT" != "success" ]; then
             echo "Matrix job 'verify' finished with result: $VERIFY_RESULT" >&2
+            exit 1
+          fi
+          if [ "$DEP_REVIEW_RESULT" != "success" ] && [ "$DEP_REVIEW_RESULT" != "skipped" ]; then
+            echo "Job 'dependency-review' finished with result: $DEP_REVIEW_RESULT" >&2
             exit 1
           fi
