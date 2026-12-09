@@ -1,0 +1,34 @@
+name: Bug Report
+description: Report a bug in anchuan-ctl, transport drivers, or protocol handling.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `anchuan-ctl ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, kernel version, Python version, and transport (`native` or `usb`).
+      placeholder: "Linux 6.12, Python 3.13, SG_IO (/dev/sg2)"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized output / logs
+      description: Redact passwords, PINs, serial numbers, and raw biometric data.
+      render: text

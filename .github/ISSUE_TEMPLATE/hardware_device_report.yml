@@ -1,0 +1,31 @@
+name: Hardware Device Report
+description: Report compatibility results or a new VID/PID under the Anchuan / AisinoChip family.
+labels: ["enhancement"]
+body:
+  - type: input
+    id: vid_pid
+    attributes:
+      label: USB VID:PID (and revision)
+      placeholder: "0xABCD:0x1000 (Rev 0x0100)"
+    validations:
+      required: true
+  - type: input
+    id: os_info
+    attributes:
+      label: Operating System & Transport
+      placeholder: "Linux (SG_IO) / Windows (SPTD) / macOS (pyusb)"
+    validations:
+      required: true
+  - type: textarea
+    id: probe_output
+    attributes:
+      label: Sanitized `anchuan-ctl discover --json` and `probe --json` output
+      description: Please redact your device serial number before submitting.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Observed behavior & quirks
+      description: Which commands worked (probe, finger detect/verify/enroll, unlock, lock)?
