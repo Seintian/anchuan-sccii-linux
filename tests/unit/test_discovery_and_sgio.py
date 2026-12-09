@@ -29,6 +29,7 @@ from anchuan_sccii.discovery import (
     discover_linux_devices,
     resolve_control_device,
 )
+from anchuan_sccii.discovery import windows as discovery_win
 from anchuan_sccii.exceptions import ProtocolError, TransportError
 from anchuan_sccii.transport import linux_sgio
 from anchuan_sccii.transport.base import DataDirection, ScsiResponse
@@ -390,7 +391,7 @@ def test_windows_drive_discovery_edge_cases(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(platform, "system", lambda: "Windows")
     monkeypatch.setattr(
-        discovery,
+        discovery_win,
         "_enumerate_windows_removable_drives",
         lambda: [
             ("D", discovery.DRIVE_REMOVABLE),  # INQUIRY fails (status != 0)
@@ -430,7 +431,7 @@ def test_windows_drive_discovery_edge_cases(monkeypatch: pytest.MonkeyPatch) -> 
                 return ScsiResponse(data=b"\x01", status=0x00)
             return self._mock.execute(cdb, **kwargs)
 
-    monkeypatch.setattr(discovery, "WindowsSptdTransport", _CustomTransport)
+    monkeypatch.setattr(discovery_win, "WindowsSptdTransport", _CustomTransport)
 
     from anchuan_sccii.protocol.cdb import parse_firmware_ver as orig_parse_fw
 
@@ -439,7 +440,7 @@ def test_windows_drive_discovery_edge_cases(monkeypatch: pytest.MonkeyPatch) -> 
             raise ProtocolError("truncated fw")
         return orig_parse_fw(data)
 
-    monkeypatch.setattr(discovery, "parse_firmware_ver", _flaky_parse_fw)
+    monkeypatch.setattr(discovery_win, "parse_firmware_ver", _flaky_parse_fw)
 
     found = discover_devices(vid="abcd", pid="1000")
     assert [d.control_device for d in found] == [r"\\.\F:", r"\\.\G:"]
@@ -482,11 +483,30 @@ def test_windows_pyusb_and_macos_discovery(monkeypatch: pytest.MonkeyPatch) -> N
     assert PyUsbDiscovery().discover(vid="abcd") == []
     monkeypatch.setattr(builtins, "__import__", real_import)
 
-    # 3. Mocked WindowsDriveDiscovery
+    # 3. Mocked WindowsDriveDiscovery (empty list, single-drive non-matching, single-drive matching)
     monkeypatch.setattr(platform, "system", lambda: "Windows")
-    monkeypatch.setattr(discovery, "_enumerate_windows_removable_drives", lambda: [("E", discovery.DRIVE_CDROM)])
+    monkeypatch.setattr(discovery_win, "_enumerate_windows_removable_drives", list)
+    assert WindowsDriveDiscovery().discover(vid="abcd", pid=None) == []
+
     monkeypatch.setattr(
-        discovery,
+        discovery_win, "_enumerate_windows_removable_drives", lambda: [("Z", discovery.DRIVE_REMOVABLE)]
+    )
+    monkeypatch.setattr(
+        discovery_win,
+        "WindowsSptdTransport",
+        lambda dev_path, default_timeout_ms=2000: MockScsiTransport(
+            device_path=dev_path,
+            vendor="GENERIC",
+            product="USB",
+            firmware_version="Other",
+            default_timeout_ms=default_timeout_ms,
+        ),
+    )
+    assert WindowsDriveDiscovery().discover(vid="abcd", pid=None) == []
+
+    monkeypatch.setattr(discovery_win, "_enumerate_windows_removable_drives", lambda: [("E", discovery.DRIVE_CDROM)])
+    monkeypatch.setattr(
+        discovery_win,
         "WindowsSptdTransport",
         lambda dev_path, default_timeout_ms=2000: MockScsiTransport(
             device_path=dev_path,
@@ -519,12 +539,12 @@ def test_windows_discovery_prioritizes_cdrom_control_lun_and_pyusb_disambiguates
 ) -> None:
     monkeypatch.setattr(platform, "system", lambda: "Windows")
     monkeypatch.setattr(
-        discovery,
+        discovery_win,
         "_enumerate_windows_removable_drives",
         lambda: [("E", discovery.DRIVE_REMOVABLE), ("F", discovery.DRIVE_CDROM)],
     )
     monkeypatch.setattr(
-        discovery,
+        discovery_win,
         "WindowsSptdTransport",
         lambda dev_path, default_timeout_ms=2000: MockScsiTransport(
             device_path=dev_path,
