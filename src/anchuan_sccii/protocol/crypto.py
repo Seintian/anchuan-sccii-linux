@@ -1,4 +1,4 @@
-"""Pure-Python FIPS 46-3 DES / 3DES-EDE-ECB primitives for Anchuan CheckInSD auth.
+"""Data-oriented pure-Python FIPS 46-3 DES / 3DES-EDE-ECB primitives for Anchuan CheckInSD auth.
 
 Matches `DiskImage.dll::des_crypt` (`0x10001940`, mode=2 = 3-key 3DES-EDE-ECB)
 and `UserTool.exe` (`0x00406fb0..0x00407076`) credential proof derivation:
@@ -7,14 +7,25 @@ and `UserTool.exe` (`0x00406fb0..0x00407076`) credential proof derivation:
 2. `key_24 = trans_key[8:32]` (`K1 = [8:16]`, `K2 = [16:24]`, `K3 = [24:32]`)
 3. `proof_32 = tdes_ede_ecb_encrypt(trans_key[0:32], key_24)` (4 blocks of 8 bytes)
 4. `checkin_payload = proof_32 + seed_512[32:512]` (512 bytes)
+
+Performance architecture:
+- Precomputed 8 x 64 fused SP-boxes (`P(S_i(x))`) eliminate per-round S-box row/col
+  branching and P-box bit loops.
+- Branchless O(1) 32->48-bit E-expansion via bitwise shifts and masks.
+- Precomputed 8 x 256 byte-indexed 64-bit `IP` and `FP` lookup tables reduce 64-bit
+  permutations to 8 OR operations.
+- LRU-cached DES subkey schedules and C-level `struct` 32-bit word swapping.
 """
 
 from __future__ import annotations
 
+import struct
+from functools import lru_cache
 from typing import Literal
 
 from anchuan_sccii.exceptions import ProtocolError
 from anchuan_sccii.protocol.cdb import SECTOR_SIZE, calc_trans_key
+from anchuan_sccii.security import SecureBuffer
 
 # fmt: off
 # FIPS 46-3 Standard DES Tables (1-indexed bit positions)
@@ -38,17 +49,6 @@ _FP: tuple[int, ...] = (
     35, 3, 43, 11, 51, 19, 59, 27,
     34, 2, 42, 10, 50, 18, 58, 26,
     33, 1, 41, 9, 49, 17, 57, 25,
-)
-
-_E: tuple[int, ...] = (
-    32, 1, 2, 3, 4, 5,
-    4, 5, 6, 7, 8, 9,
-    8, 9, 10, 11, 12, 13,
-    12, 13, 14, 15, 16, 17,
-    16, 17, 18, 19, 20, 21,
-    20, 21, 22, 23, 24, 25,
-    24, 25, 26, 27, 28, 29,
-    28, 29, 30, 31, 32, 1,
 )
 
 _P: tuple[int, ...] = (
@@ -142,11 +142,43 @@ def _permute(val: int, table: tuple[int, ...], in_bits: int) -> int:
     return out
 
 
+def _build_byte_perm_table(table: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
+    """Precompute 8 x 256 byte-to-64-bit lookup tables for IP or FP."""
+    tables: list[tuple[int, ...]] = []
+    for byte_idx in range(8):
+        shift = 56 - 8 * byte_idx
+        tables.append(tuple(_permute(byte_val << shift, table, 64) for byte_val in range(256)))
+    return tuple(tables)
+
+
+def _build_sp_boxes() -> tuple[tuple[int, ...], ...]:
+    """Precompute 8 x 64 fused S-box + P-box 32-bit lookup tables."""
+    sp_boxes: list[tuple[int, ...]] = []
+    for box_idx in range(8):
+        shift = 28 - 4 * box_idx
+        sbox = _SBOX[box_idx]
+        entries: list[int] = []
+        for chunk in range(64):
+            row = ((chunk & 0x20) >> 4) | (chunk & 0x01)
+            col = (chunk >> 1) & 0x0F
+            nibble_in_32 = sbox[(row << 4) | col] << shift
+            entries.append(_permute(nibble_in_32, _P, 32))
+        sp_boxes.append(tuple(entries))
+    return tuple(sp_boxes)
+
+
+# Data-oriented precomputed tables (built once at import time from canonical FIPS 46-3 tables)
+_IP_T0, _IP_T1, _IP_T2, _IP_T3, _IP_T4, _IP_T5, _IP_T6, _IP_T7 = _build_byte_perm_table(_IP)
+_FP_T0, _FP_T1, _FP_T2, _FP_T3, _FP_T4, _FP_T5, _FP_T6, _FP_T7 = _build_byte_perm_table(_FP)
+_SP0, _SP1, _SP2, _SP3, _SP4, _SP5, _SP6, _SP7 = _build_sp_boxes()
+
+
 def _rol28(val: int, shift: int) -> int:
     return ((val << shift) | (val >> (28 - shift))) & 0x0FFFFFFF
 
 
-def _des_subkeys(key: bytes) -> list[int]:
+@lru_cache(maxsize=64)
+def _des_subkeys(key: bytes) -> tuple[int, ...]:
     if len(key) != 8:
         raise ProtocolError(f"DES key must be exactly 8 bytes, got {len(key)}")
     k64 = int.from_bytes(key, "big")
@@ -158,30 +190,68 @@ def _des_subkeys(key: bytes) -> list[int]:
         c = _rol28(c, shift)
         d = _rol28(d, shift)
         subkeys.append(_permute((c << 28) | d, _PC2, 56))
-    return subkeys
+    return tuple(subkeys)
 
 
 def _feistel(r: int, subkey: int) -> int:
-    expanded = _permute(r, _E, 32) ^ subkey
-    s_out = 0
-    for i in range(8):
-        chunk = (expanded >> (42 - 6 * i)) & 0x3F
-        row = ((chunk & 0x20) >> 4) | (chunk & 0x01)
-        col = (chunk >> 1) & 0x0F
-        s_out = (s_out << 4) | _SBOX[i][(row << 4) | col]
-    return _permute(s_out, _P, 32)
+    """Branchless O(1) E-expansion + fused 8-table SP-box lookup."""
+    expanded = (
+        ((r & 0x00000001) << 47)
+        | ((r & 0xF8000000) << 15)
+        | ((r & 0x1F800000) << 13)
+        | ((r & 0x01F80000) << 11)
+        | ((r & 0x001F8000) << 9)
+        | ((r & 0x0001F800) << 7)
+        | ((r & 0x00001F80) << 5)
+        | ((r & 0x000001F8) << 3)
+        | ((r & 0x0000001F) << 1)
+        | ((r >> 31) & 0x00000001)
+    ) ^ subkey
+    return (
+        _SP0[(expanded >> 42) & 0x3F]
+        | _SP1[(expanded >> 36) & 0x3F]
+        | _SP2[(expanded >> 30) & 0x3F]
+        | _SP3[(expanded >> 24) & 0x3F]
+        | _SP4[(expanded >> 18) & 0x3F]
+        | _SP5[(expanded >> 12) & 0x3F]
+        | _SP6[(expanded >> 6) & 0x3F]
+        | _SP7[expanded & 0x3F]
+    )
 
 
-def _des_crypt_block(block: bytes, subkeys: list[int]) -> bytes:
-    if len(block) != 8:
-        raise ProtocolError(f"DES block must be exactly 8 bytes, got {len(block)}")
-    b64 = _permute(int.from_bytes(block, "big"), _IP, 64)
-    left = (b64 >> 32) & 0xFFFFFFFF
-    right = b64 & 0xFFFFFFFF
+def _des_crypt_u64(b64: int, subkeys: tuple[int, ...]) -> int:
+    """Encrypt/decrypt a 64-bit integer block using precomputed IP, FP, and SP-boxes."""
+    ip = (
+        _IP_T0[(b64 >> 56) & 0xFF]
+        | _IP_T1[(b64 >> 48) & 0xFF]
+        | _IP_T2[(b64 >> 40) & 0xFF]
+        | _IP_T3[(b64 >> 32) & 0xFF]
+        | _IP_T4[(b64 >> 24) & 0xFF]
+        | _IP_T5[(b64 >> 16) & 0xFF]
+        | _IP_T6[(b64 >> 8) & 0xFF]
+        | _IP_T7[b64 & 0xFF]
+    )
+    left = (ip >> 32) & 0xFFFFFFFF
+    right = ip & 0xFFFFFFFF
     for sk in subkeys:
         left, right = right, left ^ _feistel(right, sk)
-    preoutput = (right << 32) | left
-    return _permute(preoutput, _FP, 64).to_bytes(8, "big")
+    pre = (right << 32) | left
+    return (
+        _FP_T0[(pre >> 56) & 0xFF]
+        | _FP_T1[(pre >> 48) & 0xFF]
+        | _FP_T2[(pre >> 40) & 0xFF]
+        | _FP_T3[(pre >> 32) & 0xFF]
+        | _FP_T4[(pre >> 24) & 0xFF]
+        | _FP_T5[(pre >> 16) & 0xFF]
+        | _FP_T6[(pre >> 8) & 0xFF]
+        | _FP_T7[pre & 0xFF]
+    )
+
+
+def _des_crypt_block(block: bytes, subkeys: tuple[int, ...]) -> bytes:
+    if len(block) != 8:
+        raise ProtocolError(f"DES block must be exactly 8 bytes, got {len(block)}")
+    return _des_crypt_u64(int.from_bytes(block, "big"), subkeys).to_bytes(8, "big")
 
 
 def des_encrypt_block(block: bytes, key: bytes) -> bytes:
@@ -194,23 +264,25 @@ def des_decrypt_block(block: bytes, key: bytes) -> bytes:
     return _des_crypt_block(block, _des_subkeys(key)[::-1])
 
 
+def _tdes_ede_ecb_core(data: bytes, sk_a: tuple[int, ...], sk_b: tuple[int, ...], sk_c: tuple[int, ...]) -> bytes:
+    n_blocks = len(data) // 8
+    blocks = struct.unpack(f">{n_blocks}Q", data)
+    out_blocks = tuple(_des_crypt_u64(_des_crypt_u64(_des_crypt_u64(blk, sk_a), sk_b), sk_c) for blk in blocks)
+    return struct.pack(f">{n_blocks}Q", *out_blocks)
+
+
 def tdes_ede_ecb_encrypt(data: bytes, key_24: bytes) -> bytes:
     """Encrypt `data` (multiple of 8 bytes) with 3-key 3DES-EDE-ECB (`E_K3(D_K2(E_K1(x)))`)."""
     if len(key_24) != 24:
         raise ProtocolError(f"3DES-EDE key must be 24 bytes, got {len(key_24)}")
     if len(data) == 0 or len(data) % 8 != 0:
         raise ProtocolError(f"3DES-EDE-ECB data must be a non-empty multiple of 8 bytes, got {len(data)}")
-    sk1 = _des_subkeys(key_24[0:8])
-    sk2_dec = _des_subkeys(key_24[8:16])[::-1]
-    sk3 = _des_subkeys(key_24[16:24])
-    out = bytearray()
-    for off in range(0, len(data), 8):
-        blk = data[off : off + 8]
-        blk = _des_crypt_block(blk, sk1)
-        blk = _des_crypt_block(blk, sk2_dec)
-        blk = _des_crypt_block(blk, sk3)
-        out.extend(blk)
-    return bytes(out)
+    return _tdes_ede_ecb_core(
+        data,
+        _des_subkeys(key_24[0:8]),
+        _des_subkeys(key_24[8:16])[::-1],
+        _des_subkeys(key_24[16:24]),
+    )
 
 
 def tdes_ede_ecb_decrypt(data: bytes, key_24: bytes) -> bytes:
@@ -219,25 +291,18 @@ def tdes_ede_ecb_decrypt(data: bytes, key_24: bytes) -> bytes:
         raise ProtocolError(f"3DES-EDE key must be 24 bytes, got {len(key_24)}")
     if len(data) == 0 or len(data) % 8 != 0:
         raise ProtocolError(f"3DES-EDE-ECB data must be a non-empty multiple of 8 bytes, got {len(data)}")
-    sk1_dec = _des_subkeys(key_24[0:8])[::-1]
-    sk2 = _des_subkeys(key_24[8:16])
-    sk3_dec = _des_subkeys(key_24[16:24])[::-1]
-    out = bytearray()
-    for off in range(0, len(data), 8):
-        blk = data[off : off + 8]
-        blk = _des_crypt_block(blk, sk3_dec)
-        blk = _des_crypt_block(blk, sk2)
-        blk = _des_crypt_block(blk, sk1_dec)
-        out.extend(blk)
-    return bytes(out)
+    return _tdes_ede_ecb_core(
+        data,
+        _des_subkeys(key_24[16:24])[::-1],
+        _des_subkeys(key_24[8:16]),
+        _des_subkeys(key_24[0:8])[::-1],
+    )
 
 
 def _swap_u32_words(data: bytes) -> bytes:
-    """Byte-swap every 4-byte word to match DiskImage.dll's little-endian uint32_t DES word casts."""
-    out = bytearray(len(data))
-    for off in range(0, len(data), 4):
-        out[off : off + 4] = data[off : off + 4][::-1]
-    return bytes(out)
+    """Byte-swap every 4-byte word in C-level `struct` pass to match DiskImage.dll's LE uint32_t casts."""
+    n_words = len(data) // 4
+    return struct.pack(f">{n_words}I", *struct.unpack(f"<{n_words}I", data))
 
 
 def diskimage_tdes_ede_ecb_encrypt(data: bytes, key_24: bytes) -> bytes:
@@ -267,15 +332,16 @@ def build_checkin_proof(
     - Encrypts `trans_key[0:32]` (4 x 8B blocks) using either `DiskImage.dll`
       little-endian-word 3DES-EDE-ECB (`des_word_endian="little"`) or standard
       big-endian FIPS 46-3 3DES-EDE-ECB (`des_word_endian="big"`) with `key_24 = trans_key[8:32]`
-    - Returns `encrypted_32 + seed[32:512]` (512 bytes)
+    - Returns `encrypted_32 + seed[32:512]` (512 bytes) while wiping intermediate key material.
     """
     if len(seed) < SECTOR_SIZE:
         raise ProtocolError(f"CheckInSD seed must be at least {SECTOR_SIZE} bytes, got {len(seed)}")
     if des_word_endian not in ("little", "big"):
         raise ProtocolError(f"des_word_endian must be 'little' or 'big', got {des_word_endian!r}")
-    trans_key = calc_trans_key(password, seed[:SECTOR_SIZE], max_len=max_len)
-    if des_word_endian == "little":
-        encrypted_32 = diskimage_tdes_ede_ecb_encrypt(trans_key, trans_key[8:32])
-    else:
-        encrypted_32 = tdes_ede_ecb_encrypt(trans_key, trans_key[8:32])
+    with SecureBuffer(calc_trans_key(password, seed[:SECTOR_SIZE], max_len=max_len)) as trans_key_buf:
+        trans_key = trans_key_buf.to_bytes()
+        if des_word_endian == "little":
+            encrypted_32 = diskimage_tdes_ede_ecb_encrypt(trans_key, trans_key[8:32])
+        else:
+            encrypted_32 = tdes_ede_ecb_encrypt(trans_key, trans_key[8:32])
     return encrypted_32 + seed[32:SECTOR_SIZE]
