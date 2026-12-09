@@ -15,7 +15,7 @@ from types import TracebackType
 from typing import Any, NamedTuple
 
 from anchuan_sccii.exceptions import TransportError
-from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
+from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse, validate_scsi_execute_args
 
 _logger = logging.getLogger(__name__)
 
@@ -441,14 +441,7 @@ class PyUsbBotTransport:
     ) -> ScsiResponse:
         if self._dev is None or self._ep_in is None or self._ep_out is None:
             raise TransportError(f"Transport for {self._device_path!r} is not open.")
-        if not (1 <= len(cdb) <= 16):
-            raise TransportError(f"Invalid CDB length: {len(cdb)} (must be 1..16).")
-        if data_in_len < 0:
-            raise TransportError(f"Invalid data_in_len: {data_in_len} (must be >= 0).")
-
-        effective_timeout = self._default_timeout_ms if timeout_ms is None else timeout_ms
-        if effective_timeout < 0:
-            raise TransportError(f"Invalid timeout_ms: {effective_timeout} (must be >= 0).")
+        effective_timeout = validate_scsi_execute_args(cdb, data_in_len, timeout_ms, self._default_timeout_ms)
 
         csw_status, received, csw_residue = self._execute_bot_transaction(
             cdb, direction, data_out, data_in_len, effective_timeout

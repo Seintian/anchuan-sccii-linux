@@ -8,7 +8,8 @@ from types import TracebackType
 from typing import Any
 
 from anchuan_sccii.exceptions import TransportError
-from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
+from anchuan_sccii.security import wipe_ctypes_buffer
+from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse, validate_scsi_execute_args
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -161,13 +162,7 @@ class WindowsSptdTransport:
     ) -> ScsiResponse:
         if self._handle is None:
             raise TransportError(f"Transport for {self._device_path!r} is not open.")
-        if not (1 <= len(cdb) <= 16):
-            raise TransportError(f"Invalid CDB length: {len(cdb)} (must be 1..16).")
-        if data_in_len < 0:
-            raise TransportError(f"Invalid data_in_len: {data_in_len} (must be >= 0).")
-        effective_timeout = self._default_timeout_ms if timeout_ms is None else timeout_ms
-        if effective_timeout < 0:
-            raise TransportError(f"Invalid timeout_ms: {effective_timeout} (must be >= 0).")
+        effective_timeout = validate_scsi_execute_args(cdb, data_in_len, timeout_ms, self._default_timeout_ms)
 
         buf = _ScsiPassThroughDirectWithBuffers()
         buf.sptd.Length = ctypes.sizeof(_ScsiPassThroughDirect)
@@ -195,34 +190,37 @@ class WindowsSptdTransport:
             buf.sptd.DataTransferLength = 0
             buf.sptd.DataBuffer = 0
 
-        bytes_returned = ctypes.c_uint32(0)
-        kernel32 = self._kernel32 or _get_kernel32()
-        ok = kernel32.DeviceIoControl(
-            ctypes.c_void_p(self._handle),
-            IOCTL_SCSI_PASS_THROUGH_DIRECT,
-            ctypes.byref(buf),
-            ctypes.sizeof(buf),
-            ctypes.byref(buf),
-            ctypes.sizeof(buf),
-            ctypes.byref(bytes_returned),
-            None,
-        )
-        if not ok:
-            ctypes_mod: Any = ctypes
-            err = ctypes_mod.get_last_error()
-            raise TransportError(f"DeviceIoControl(IOCTL_SCSI_PASS_THROUGH_DIRECT) failed with WinError {err}.")
+        try:
+            bytes_returned = ctypes.c_uint32(0)
+            kernel32 = self._kernel32 or _get_kernel32()
+            ok = kernel32.DeviceIoControl(
+                ctypes.c_void_p(self._handle),
+                IOCTL_SCSI_PASS_THROUGH_DIRECT,
+                ctypes.byref(buf),
+                ctypes.sizeof(buf),
+                ctypes.byref(buf),
+                ctypes.sizeof(buf),
+                ctypes.byref(bytes_returned),
+                None,
+            )
+            if not ok:
+                ctypes_mod: Any = ctypes
+                err = ctypes_mod.get_last_error()
+                raise TransportError(f"DeviceIoControl(IOCTL_SCSI_PASS_THROUGH_DIRECT) failed with WinError {err}.")
 
-        if data_buf is not None and buf.sptd.DataIn == SCSI_IOCTL_DATA_IN:
-            transferred = min(data_in_len, int(buf.sptd.DataTransferLength))
-            received = data_buf.raw[:transferred]
-            residue = max(0, data_in_len - transferred)
-        elif data_buf is not None and buf.sptd.DataIn == SCSI_IOCTL_DATA_OUT:
-            received = b""
-            residue = max(0, len(data_out) - int(buf.sptd.DataTransferLength))
-        else:
-            received = b""
-            residue = 0
+            if data_buf is not None and buf.sptd.DataIn == SCSI_IOCTL_DATA_IN:
+                transferred = min(data_in_len, int(buf.sptd.DataTransferLength))
+                received = data_buf.raw[:transferred]
+                residue = max(0, data_in_len - transferred)
+            elif data_buf is not None and buf.sptd.DataIn == SCSI_IOCTL_DATA_OUT:
+                received = b""
+                residue = max(0, len(data_out) - int(buf.sptd.DataTransferLength))
+            else:
+                received = b""
+                residue = 0
 
-        sense_len = min(SENSE_BUF_LEN, int(buf.sptd.SenseInfoLength))
-        sense = bytes(buf.SenseBuf)[:sense_len]
-        return ScsiResponse(status=buf.sptd.ScsiStatus, data=received, sense=sense, residue=residue)
+            sense_len = min(SENSE_BUF_LEN, int(buf.sptd.SenseInfoLength))
+            sense = bytes(buf.SenseBuf)[:sense_len]
+            return ScsiResponse(status=buf.sptd.ScsiStatus, data=received, sense=sense, residue=residue)
+        finally:
+            wipe_ctypes_buffer(data_buf)

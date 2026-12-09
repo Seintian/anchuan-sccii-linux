@@ -6,7 +6,26 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Protocol, runtime_checkable
 
+from anchuan_sccii.exceptions import TransportError
+
 DEFAULT_TIMEOUT_MS = 45_000  # Matches DEVICEIO.dll::sub_1720 TimeOutValue = 0x2D (45s)
+
+
+def validate_scsi_execute_args(
+    cdb: bytes,
+    data_in_len: int,
+    timeout_ms: int | None,
+    default_timeout_ms: int,
+) -> int:
+    """Validate common SCSI `execute()` arguments and return the effective timeout in ms."""
+    if not (1 <= len(cdb) <= 16):
+        raise TransportError(f"Invalid CDB length: {len(cdb)} (must be 1..16).")
+    if data_in_len < 0:
+        raise TransportError(f"Invalid data_in_len: {data_in_len} (must be >= 0).")
+    effective_timeout = default_timeout_ms if timeout_ms is None else timeout_ms
+    if effective_timeout < 0:
+        raise TransportError(f"Invalid timeout_ms: {effective_timeout} (must be >= 0).")
+    return effective_timeout
 
 
 class DataDirection(IntEnum):

@@ -9,7 +9,8 @@ import os
 from types import TracebackType
 
 from anchuan_sccii.exceptions import TransportError
-from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
+from anchuan_sccii.security import wipe_ctypes_buffer
+from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse, validate_scsi_execute_args
 
 SG_IO = 0x2285
 SG_DXFER_NONE = -1
@@ -137,13 +138,7 @@ class LinuxSgIoTransport:
     ) -> ScsiResponse:
         if self._fd is None:
             raise TransportError(f"Transport for {self._device_path!r} is not open.")
-        if not (1 <= len(cdb) <= 16):
-            raise TransportError(f"Invalid CDB length: {len(cdb)} (must be 1..16).")
-        if data_in_len < 0:
-            raise TransportError(f"Invalid data_in_len: {data_in_len} (must be >= 0).")
-        effective_timeout = self._default_timeout_ms if timeout_ms is None else timeout_ms
-        if effective_timeout < 0:
-            raise TransportError(f"Invalid timeout_ms: {effective_timeout} (must be >= 0).")
+        effective_timeout = validate_scsi_execute_args(cdb, data_in_len, timeout_ms, self._default_timeout_ms)
 
         cmd_buf = ctypes.create_string_buffer(cdb, len(cdb))
         sense_buf = ctypes.create_string_buffer(SENSE_BUF_LEN)
@@ -161,42 +156,46 @@ class LinuxSgIoTransport:
             data_buf = None
             dxfer_len = 0
 
-        hdr = SgIoHdr()
-        hdr.interface_id = ord("S")
-        hdr.dxfer_direction = dxfer_dir
-        hdr.cmd_len = len(cdb)
-        hdr.mx_sb_len = SENSE_BUF_LEN
-        hdr.dxfer_len = dxfer_len
-        hdr.dxferp = ctypes.addressof(data_buf) if data_buf is not None else 0
-        hdr.cmdp = ctypes.addressof(cmd_buf)
-        hdr.sbp = ctypes.addressof(sense_buf)
-        hdr.timeout = effective_timeout
-
         try:
-            _sg_ioctl(self._fd, hdr)
-        except OSError as exc:
-            if exc.errno == errno.EPERM and not self._device_path.startswith("/dev/sg"):
+            hdr = SgIoHdr()
+            hdr.interface_id = ord("S")
+            hdr.dxfer_direction = dxfer_dir
+            hdr.cmd_len = len(cdb)
+            hdr.mx_sb_len = SENSE_BUF_LEN
+            hdr.dxfer_len = dxfer_len
+            hdr.dxferp = ctypes.addressof(data_buf) if data_buf is not None else 0
+            hdr.cmdp = ctypes.addressof(cmd_buf)
+            hdr.sbp = ctypes.addressof(sense_buf)
+            hdr.timeout = effective_timeout
+
+            try:
+                _sg_ioctl(self._fd, hdr)
+            except OSError as exc:
+                if exc.errno == errno.EPERM and not self._device_path.startswith("/dev/sg"):
+                    raise TransportError(
+                        f"SG_IO ioctl failed on {self._device_path!r}: {exc}. "
+                        "Linux blocks vendor SCSI opcodes on /dev/sd* and /dev/sr* without CAP_SYS_RAWIO; "
+                        "load the 'sg' driver (`sudo modprobe sg`), install udev/70-anchuan-sccii.rules, "
+                        "and target the LUN 2 /dev/sg* node (or run with sudo)."
+                    ) from exc
+                raise TransportError(f"SG_IO ioctl failed on {self._device_path!r}: {exc}") from exc
+
+            if hdr.host_status != 0:
                 raise TransportError(
-                    f"SG_IO ioctl failed on {self._device_path!r}: {exc}. "
-                    "Linux blocks vendor SCSI opcodes on /dev/sd* and /dev/sr* without CAP_SYS_RAWIO; "
-                    "load the 'sg' driver (`sudo modprobe sg`), install udev/70-anchuan-sccii.rules, "
-                    "and target the LUN 2 /dev/sg* node (or run with sudo)."
-                ) from exc
-            raise TransportError(f"SG_IO ioctl failed on {self._device_path!r}: {exc}") from exc
+                    f"SG_IO host adapter error on {self._device_path!r}: host_status=0x{hdr.host_status:04x}"
+                )
+            if (hdr.driver_status & 0x0F) not in (DRIVER_OK, DRIVER_SENSE):
+                raise TransportError(
+                    f"SG_IO driver error on {self._device_path!r}: driver_status=0x{hdr.driver_status:04x}"
+                )
 
-        if hdr.host_status != 0:
-            raise TransportError(
-                f"SG_IO host adapter error on {self._device_path!r}: host_status=0x{hdr.host_status:04x}"
+            received = (
+                data_buf.raw[: max(0, dxfer_len - hdr.resid)]
+                if (data_buf is not None and dxfer_dir == SG_DXFER_FROM_DEV)
+                else b""
             )
-        if (hdr.driver_status & 0x0F) not in (DRIVER_OK, DRIVER_SENSE):
-            raise TransportError(
-                f"SG_IO driver error on {self._device_path!r}: driver_status=0x{hdr.driver_status:04x}"
-            )
-
-        received = (
-            data_buf.raw[: max(0, dxfer_len - hdr.resid)]
-            if (data_buf is not None and dxfer_dir == SG_DXFER_FROM_DEV)
-            else b""
-        )
-        sense = sense_buf.raw[: hdr.sb_len_wr]
-        return ScsiResponse(status=hdr.status, data=received, sense=sense, residue=hdr.resid)
+            sense = sense_buf.raw[: hdr.sb_len_wr]
+            return ScsiResponse(status=hdr.status, data=received, sense=sense, residue=hdr.resid)
+        finally:
+            wipe_ctypes_buffer(data_buf)
+            wipe_ctypes_buffer(cmd_buf)

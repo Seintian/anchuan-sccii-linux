@@ -7,6 +7,7 @@ from types import TracebackType
 from typing import Literal
 
 from anchuan_sccii.exceptions import TransportError
+from anchuan_sccii.security import constant_time_equals
 from anchuan_sccii.transport.base import DEFAULT_TIMEOUT_MS, DataDirection, ScsiResponse
 
 # SCSI Check Condition status + fixed-format sense helper
@@ -199,7 +200,7 @@ class MockScsiTransport:
             if direction != DataDirection.OUT or len(data_out) == 0 or len(data_out) % 512 != 0:
                 return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x26, 0x00))
             candidate = data_out.rstrip(b"\x00")
-            if candidate == self._expected_password:
+            if constant_time_equals(candidate, self._expected_password):
                 self.authenticated = True
                 return ScsiResponse(status=SCSI_STATUS_GOOD)
             self.authenticated = False
@@ -216,7 +217,7 @@ class MockScsiTransport:
                     self.data_key_seed,
                     des_word_endian=self.des_word_endian,
                 )
-                if data_out[:512] != expected:
+                if not constant_time_equals(data_out[:512], expected):
                     self.authenticated = False
                     return ScsiResponse(status=SCSI_STATUS_CHECK_CONDITION, sense=_make_sense(0x05, 0x21, 0x00))
             self.authenticated = True
