@@ -94,10 +94,10 @@ To support the broader Aisino / Anchuan hardware family without hardcoding singl
 
 | Component | Requirement | Notes |
 |---|---|---|
-| **Python Runtime** | `>= 3.11` (tested on `3.11`, `3.12`, `3.13`) | Core package has **zero mandatory third-party runtime dependencies** (pure-Python FIPS 46-3 DES/3DES, `ctypes`/`fcntl` transports, `struct` BOT parser). |
-| **Package Manager** | `uv` (recommended) or PEP 517 (`hatchling`) | Editable install: `uv sync --all-extras && uv tool install --editable .` |
-| **Optional `usb` Extra** | `pyusb >= 1.2.1` + system `libusb-1.0` | Required only for `PyUsbBotTransport` (`--transport usb` or `usb://<vid>:<pid>[:<lun>]`) and `PyUsbDiscovery` (macOS / universal fallback). Install via `uv sync --extra usb`. |
-| **Development Extra** | `mypy >= 1.13`, `pytest >= 8.0`, `pytest-cov >= 5.0`, `ruff >= 0.8.0` | Unit, integration, and E2E suites plus strict static typing (`mypy`), linting, and formatting verification across Linux, Windows, and macOS CI. |
+| **Python Runtime** | `>= 3.11` (tested on `3.11`, `3.12`, `3.13`, `3.14`) | Core package has **zero mandatory third-party runtime dependencies** (pure-Python FIPS 46-3 DES/3DES, `ctypes`/`fcntl` transports, `struct` BOT parser). |
+| **Package Manager** | `uv` (recommended) or PEP 517 (`hatchling`) | Editable install: `uv sync --all-extras && uv tool install --editable .` (dynamic version sourced from `src/anchuan_sccii/__init__.py`). |
+| **Optional `usb` Extra** | `pyusb >= 1.2.1, != 1.3.0` + system `libusb-1.0` | Required only for `PyUsbBotTransport` (`--transport usb` or `usb://<vid>:<pid>[:<lun>]`) and `PyUsbDiscovery` (macOS / universal fallback). Install via `uv sync --no-dev --extra usb`. |
+| **Development Group (`[dependency-groups]`)** | `hypothesis >= 6.170`, `mypy >= 2.4`, `pytest >= 9.2`, `pytest-cov >= 7.1`, `ruff >= 0.17.6` | Unit, integration, property, and E2E suites enforcing **100% statement and branch coverage**, strict static typing (`mypy src tests tools`), linting, and formatting verification across Linux, Windows, and macOS CI. |
 
 ### 2.2 Operating System & Driver Matrix
 
