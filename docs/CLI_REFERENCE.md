@@ -1,6 +1,6 @@
 # `anchuan-ctl` — Comprehensive Command-Line Interface Reference
 
-This document provides the complete operational specification for the `anchuan-ctl` userspace utility (package `anchuan-sccii-linux`, version `0.2.0`). All subcommands, flags, default values, exit codes, and underlying SCSI Command Descriptor Block (CDB) exchanges are documented directly from [src/anchuan_sccii/cli.py](../src/anchuan_sccii/cli.py). For system architecture, design patterns, platform requirements, and hardware quirks, consult [ARCHITECTURE.md](ARCHITECTURE.md).
+This document provides the complete operational specification for the `anchuan-ctl` userspace utility (package `anchuan-sccii-linux`, version `0.2.0`). All subcommands, flags, default values, exit codes, and underlying SCSI Command Descriptor Block (CDB) exchanges are documented directly from [src/anchuan_sccii/cli/](../src/anchuan_sccii/cli/). For system architecture, design patterns, platform requirements, and hardware quirks, consult [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 

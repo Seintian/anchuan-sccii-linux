@@ -50,16 +50,18 @@ anchuan-sccii-linux/
 │   ├── transport/          # Strategy Pattern: ScsiTransport, LinuxSgIoTransport, WindowsSptdTransport, PyUsbBotTransport, MockScsiTransport
 │   ├── protocol/
 │   │   ├── cdb.py          # Typed SCSI CDB builders, response parsers, and CalcTransKey (SHA-256)
-│   │   ├── crypto.py       # Pure-Python FIPS 46-3 DES / 3DES-EDE-ECB (LE & BE word endianness) & CheckInSD proof builder
+│   │   ├── crypto.py       # Data-oriented SP-box FIPS 46-3 DES / 3DES-EDE-ECB (branchless E-expansion, IP/FP tables) & CheckInSD proof builder
 │   │   ├── auth.py         # Strategy Pattern: CheckInSdAuthStrategy, DirectPasswordAuthStrategy, BiometricAuthStrategy
 │   │   ├── biometric.py    # Complete 19-opcode 0xF8 ExecuteCmd_ext biometric protocol layer
 │   │   ├── cos.py          # Two-phase 0xF7 COS APDU and 0xF8 vendor command tunnels
-│   │   └── pcap_parser.py  # USBPcap / BOT CBW-CSW SCSI transaction decoder
+│   │   └── pcap_parser.py  # Zero-copy mmap USBPcap / BOT CBW-CSW SCSI transaction decoder
+│   ├── discovery/          # Strategy Pattern: LinuxSysfsDiscovery, Farm-parallel WindowsDriveDiscovery, PyUsbDiscovery
+│   ├── cli/                # Modular `anchuan-ctl` CLI package (parser, common, spec, commands/{device,finger,security,capture})
+│   ├── security.py         # Constant-time equality (`hmac.compare_digest`) & in-place memory zeroization (`SecureBuffer`, ctypes wiping)
 │   ├── profiles.py         # DeviceProfileRegistry (AISINO_SCCII_V1, AISINO_FAMILY_GENERIC) & DeviceCapabilities
-│   ├── discovery.py        # Strategy Pattern: LinuxSysfsDiscovery, WindowsDriveDiscovery, PyUsbDiscovery (multi-PID)
 │   ├── session.py          # Linear Type-State session pipeline with fast 5s handshake & idle auto-lock handling
 │   ├── exceptions.py       # Domain exception hierarchy (Transport, Protocol, Auth, State, SessionExpired)
-│   └── cli.py              # `anchuan-ctl` CLI entrypoint
+│   └── __main__.py         # `python -m anchuan_sccii` entrypoint
 ├── tests/
 │   ├── unit/               # CDB, FIPS 46-3 crypto, auth strategies, biometric, COS, discovery, transports, profiles, session states
 │   ├── integration/        # Full session lifecycle & synthetic .pcapng decoding

@@ -10,17 +10,18 @@ The software architecture decouples hardware discovery, low-level OS SCSI transp
 
 ```mermaid
 flowchart TD
-    CLI["anchuan-ctl CLI (cli.py)"] --> DISC["DiscoveryStrategy (discovery.py)"]
+    CLI["anchuan-ctl CLI (cli/)"] --> DISC["DiscoveryStrategy (discovery/)"]
     CLI --> REG["DeviceProfileRegistry (profiles.py)"]
     CLI --> SESS["Linear Type-State Session Pipeline (session.py)"]
+    CLI --> SEC["Security Primitives (security.py)"]
 
-    DISC --> D1["LinuxSysfsDiscovery"]
-    DISC --> D2["WindowsDriveDiscovery"]
-    DISC --> D3["PyUsbDiscovery"]
+    DISC --> D1["LinuxSysfsDiscovery (discovery/linux.py)"]
+    DISC --> D2["WindowsDriveDiscovery (Farm-parallel, discovery/windows.py)"]
+    DISC --> D3["PyUsbDiscovery (discovery/pyusb.py)"]
 
     SESS --> AUTH["AuthStrategy (protocol/auth.py)"]
     SESS --> TRANS["ScsiTransport (transport/base.py)"]
-    SESS --> PROTO["Protocol Layer (cdb.py, crypto.py, biometric.py, cos.py)"]
+    SESS --> PROTO["Protocol Layer (cdb.py, SP-box crypto.py, biometric.py, cos.py)"]
 
     AUTH --> A1["CheckInSdAuthStrategy"]
     AUTH --> A2["DirectPasswordAuthStrategy"]
@@ -65,7 +66,7 @@ Runtime variability is isolated behind three orthogonal `typing.Protocol` / abst
    - `CheckInSdAuthStrategy`: `SetVerifyMethod(0x5A)` → `GetDataKey` (`0xFB 0x26`) → `CalcTransKey` (iterative SHA-256) + 3-key 3DES-EDE-ECB proof → `CheckInSD` (`0xFB 0x22`). Parameterizable via `DeviceProfile` (`des_word_endian`, `checkin_flag`).
    - `DirectPasswordAuthStrategy`: Sector-padded `VerifyPassword` (`0xFB 0x21`) or `VerifyAdminPassword` (`0xFB 0x40`, administrator role).
    - `BiometricAuthStrategy`: `SetVerifyMethod_ex(0xA5)` (`0xFB 0x13 0x55`) → optional `DetectFinger` (`0xF8 0x02`) polling → 1:N `VerifyFinger` (`0xF8 0x03`).
-3. **Discovery Axis — `DiscoveryStrategy` (`src/anchuan_sccii/discovery.py`):**
+3. **Discovery Axis — `DiscoveryStrategy` (`src/anchuan_sccii/discovery/`):**
    - `LinuxSysfsDiscovery`: Traverses `/sys/class/scsi_device` and parent USB descriptors to enumerate all LUNs (`public-disk`, `privdisk`, `cdrom-control`), detect `sg` module presence, and compute SCSI host rescan paths. Supports exact `(vid, pid)` or manufacturer-wide wildcard (`pid=None`).
    - `WindowsDriveDiscovery`: Enumerates logical drives via `GetLogicalDriveStringsW` / `GetDriveTypeW` (`DRIVE_REMOVABLE`, `DRIVE_CDROM`) and probes `INQUIRY` / `GetFirmwareVer` with a bounded timeout to locate Aisino/Anchuan control volumes.
    - `PyUsbDiscovery`: Cross-platform `usb.core.find(find_all=True, idVendor=...)` fallback for macOS, Linux, and Windows when `pyusb` is installed, producing `usb://<vid>:<pid>:<lun>` targets.
@@ -151,7 +152,7 @@ All protocol layers are grounded in static x86 disassembly of `DEVICEIO.dll`, `C
 
 ### 5.2 CLI Error Boundary & Exit Code Contract
 
-`anchuan-ctl` (`src/anchuan_sccii/cli.py`) enforces a strict zero-traceback boundary at `main()`:
+`anchuan-ctl` (`src/anchuan_sccii/cli/`) enforces a strict zero-traceback boundary at `main()`:
 
 | Exit Code | Condition |
 |---:|---|
