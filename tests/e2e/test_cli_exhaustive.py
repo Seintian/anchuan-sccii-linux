@@ -80,7 +80,7 @@ def test_cli_parse_capture_missing_file(tmp_path: Path, capsys: pytest.CaptureFi
 
 
 def test_cli_probe_transport_error_exit_code(capsys: pytest.CaptureFixture[str]) -> None:
-    with patch("anchuan_sccii.cli.create_platform_transport", side_effect=TransportError("No such device")):
+    with patch("anchuan_sccii.cli.common.create_platform_transport", side_effect=TransportError("No such device")):
         rc = main(["probe", "/dev/sg99"])
     assert rc == 1
     assert "No such device" in capsys.readouterr().err
@@ -95,6 +95,9 @@ def test_cli_remaining_edge_branches(
     import time
 
     from anchuan_sccii import cli
+    from anchuan_sccii.cli import common as cli_common
+    from anchuan_sccii.cli.commands import device as cli_device
+    from anchuan_sccii.cli.commands import finger as cli_finger
     from anchuan_sccii.discovery import AnchuanDeviceInfo, ScsiLunInfo
     from anchuan_sccii.exceptions import ProtocolError
     from anchuan_sccii.protocol.biometric import ExecuteExtResponse
@@ -118,7 +121,7 @@ def test_cli_remaining_edge_branches(
     # 2. discover text output when needs_sg_module is False
     lun = ScsiLunInfo("1:0:0:2", "host1", 2, 5, "cdrom-control", "ANCHUAN", "SCCII", "/dev/sr0", "/dev/sg2")
     dev = AnchuanDeviceInfo("1-4", "abcd", "1000", "host1", (lun,), sg_module_loaded=True)
-    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: [dev])
+    monkeypatch.setattr(cli_device, "discover_devices", lambda **_kw: [dev])
     assert main(["discover"]) == 0
     out = capsys.readouterr().out
     assert "SG Driver      : LOADED" in out
@@ -140,7 +143,7 @@ def test_cli_remaining_edge_branches(
                 cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
             )
 
-    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: _NoSdSnMock())
+    monkeypatch.setattr(cli_common, "_open_transport", lambda *_a, **_kw: _NoSdSnMock())
     assert main(["probe", "/dev/sg2", "--mock"]) == 0
     probe_out = capsys.readouterr().out
     assert "SDState   : UNSUPPORTED" in probe_out
@@ -148,16 +151,16 @@ def test_cli_remaining_edge_branches(
     # 4. finger enroll: poll timeout (text mode, with sleep) and step failure (text + JSON)
     absent_mock = MockScsiTransport()
     absent_mock.finger_present = False
-    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: absent_mock)
+    monkeypatch.setattr(cli_common, "_open_transport", lambda *_a, **_kw: absent_mock)
     sleep_calls: list[float] = []
     monkeypatch.setattr(time, "sleep", sleep_calls.append)
     assert main(["finger", "enroll", "/dev/sg2", "--mock", "--poll", "--max-polls", "2", "--interval", "0"]) == 1
     assert sleep_calls == [0.0]
     assert "Timed out waiting for finger" in capsys.readouterr().err
 
-    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: MockScsiTransport())
+    monkeypatch.setattr(cli_common, "_open_transport", lambda *_a, **_kw: MockScsiTransport())
     monkeypatch.setattr(
-        cli,
+        cli_finger,
         "enroll_finger_step",
         lambda _t, _u, _s: ExecuteExtResponse(status=0x01, payload=b"", raw_frame=b"\x01"),
     )
@@ -168,15 +171,15 @@ def test_cli_remaining_edge_branches(
 
     # 5. unlock: Linux non-mock rescan tip + exception when transport is already closed
     monkeypatch.setattr(platform, "system", lambda: "Linux")
-    monkeypatch.setattr(cli, "resolve_control_device", lambda dev, **_kw: dev)
+    monkeypatch.setattr(cli_common, "resolve_control_device", lambda dev, **_kw: dev)
     monkeypatch.setattr(
-        cli,
+        cli_common,
         "create_platform_transport",
         lambda dev, **_kw: MockScsiTransport(device_path=dev, expected_password=b"secret123"),
     )
-    monkeypatch.setattr(cli, "_open_transport", cli._open_transport)
-    # Restore real _open_transport by importing fresh reference via patch below
-    with patch("anchuan_sccii.cli._open_transport", return_value=MockScsiTransport(expected_password=b"secret123")):
+    with patch(
+        "anchuan_sccii.cli.common._open_transport", return_value=MockScsiTransport(expected_password=b"secret123")
+    ):
         monkeypatch.setattr(sys, "stdin", io.StringIO("secret123\n"))
         assert main(["unlock", "/dev/sg2", "--password-stdin"]) == 0
         assert "scsi_host" in capsys.readouterr().out
@@ -197,13 +200,13 @@ def test_cli_remaining_edge_branches(
                 cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
             )
 
-    with patch("anchuan_sccii.cli._open_transport", return_value=_DropAndCloseOnAuthTransport()):
+    with patch("anchuan_sccii.cli.common._open_transport", return_value=_DropAndCloseOnAuthTransport()):
         monkeypatch.setattr(sys, "stdin", io.StringIO("secret123\n"))
         assert main(["unlock", "/dev/sg2", "--mock", "--password-stdin"]) == 1
         assert "usb dropped and closed" in capsys.readouterr().err
 
     # 6. set-password text output
-    with patch("anchuan_sccii.cli._open_transport", return_value=MockScsiTransport()):
+    with patch("anchuan_sccii.cli.common._open_transport", return_value=MockScsiTransport()):
         monkeypatch.setattr(sys, "stdin", io.StringIO("newpass123\n"))
         assert main(["set-password", "/dev/sg2", "--mock", "--password-stdin"]) == 0
         assert "Device password updated" in capsys.readouterr().out
@@ -224,7 +227,7 @@ def test_cli_remaining_edge_branches(
                 cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
             )
 
-    with patch("anchuan_sccii.cli._open_transport", return_value=_FailLogoutMock()):
+    with patch("anchuan_sccii.cli.common._open_transport", return_value=_FailLogoutMock()):
         assert main(["lock", "/dev/sg2", "--mock"]) == 1
         assert "LogoutSD failed" in capsys.readouterr().err
 
@@ -236,10 +239,10 @@ def test_cli_remaining_edge_branches(
     assert "GetSDState" in no_csw_out
     assert "[CSW" not in no_csw_out
 
-    # 9. Module entrypoint (`if __name__ == "__main__":`)
+    # 9. Module entrypoints (`python -m anchuan_sccii` and `python -m anchuan_sccii.cli`)
     monkeypatch.setattr(sys, "argv", ["anchuan-ctl", "spec"])
-    assert cli.__file__ is not None
-    with pytest.raises(SystemExit) as exc_info:
-        runpy.run_path(cli.__file__, run_name="__main__")
-    assert exc_info.value.code == 0
-    _ = capsys.readouterr()
+    for mod_name in ("anchuan_sccii", "anchuan_sccii.cli"):
+        with pytest.raises(SystemExit) as exc_info:
+            runpy.run_module(mod_name, run_name="__main__")
+        assert exc_info.value.code == 0
+        _ = capsys.readouterr()

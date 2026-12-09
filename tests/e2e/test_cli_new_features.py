@@ -11,6 +11,8 @@ import sys
 import pytest
 
 from anchuan_sccii import cli
+from anchuan_sccii.cli import common as cli_common
+from anchuan_sccii.cli.commands import device as cli_device
 from anchuan_sccii.discovery import AnchuanDeviceInfo, ScsiLunInfo
 
 
@@ -24,7 +26,7 @@ def test_cli_discover_found_and_empty(monkeypatch: pytest.MonkeyPatch, capsys: p
         luns=(ScsiLunInfo("1:0:0:2", "host1", 2, 5, "cdrom-control", "USB", "Flash Drive", "/dev/sr0", None),),
         sg_module_loaded=False,
     )
-    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: [sample])
+    monkeypatch.setattr(cli_device, "discover_devices", lambda **_kw: [sample])
     assert cli.main(["discover"]) == 0
     out = capsys.readouterr().out
     assert "USB 1-4" in out
@@ -34,7 +36,7 @@ def test_cli_discover_found_and_empty(monkeypatch: pytest.MonkeyPatch, capsys: p
     payload = json.loads(capsys.readouterr().out)
     assert payload[0]["control_device"] == "/dev/sr0"
 
-    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: [])
+    monkeypatch.setattr(cli_device, "discover_devices", lambda **_kw: [])
     assert cli.main(["discover"]) == 1
     assert "No Anchuan SCCII USB Key" in capsys.readouterr().out
 
@@ -51,7 +53,7 @@ def test_cli_discover_found_and_empty(monkeypatch: pytest.MonkeyPatch, capsys: p
         luns=(ScsiLunInfo("win:E:0:2", "win-E", 2, 5, "cdrom-control", "USB", "Flash Drive", r"\\.\E:", None),),
         sg_module_loaded=True,
     )
-    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: [win_sample])
+    monkeypatch.setattr(cli_device, "discover_devices", lambda **_kw: [win_sample])
     assert cli.main(["discover", "--vid", "0xabcd", "--pid", "2001", "--transport", "usb", "--json"]) == 0
     win_payload = json.loads(capsys.readouterr().out)
     assert win_payload[0]["pid"] == "0x2001"
@@ -64,14 +66,14 @@ def test_cli_unlock_all_methods_mock(monkeypatch: pytest.MonkeyPatch, capsys: py
 
     # CheckInSD (flag=0) must NOT send a redundant UnlockDisk (0xFB 0x42)
     checkin_mock = MockScsiTransport(device_path="/dev/sg2", expected_password=b"secret123")
-    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: checkin_mock)
+    monkeypatch.setattr(cli_common, "_open_transport", lambda *_a, **_kw: checkin_mock)
     monkeypatch.setattr(sys, "stdin", io.StringIO("secret123\n"))
     assert cli.main(["unlock", "/dev/sg2", "--mock", "--method", "checkin", "--password-stdin"]) == 0
     assert "via checkin-sd" in capsys.readouterr().out
     assert checkin_mock.privdisk_unlocked is True
     assert not any(rec.cdb[:2] == b"\xfb\x42" for rec in checkin_mock.history)
 
-    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: MockScsiTransport(device_path="/dev/sg2"))
+    monkeypatch.setattr(cli_common, "_open_transport", lambda *_a, **_kw: MockScsiTransport(device_path="/dev/sg2"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("secret123\n"))
     assert cli.main(["unlock", "/dev/sg2", "--mock", "--method", "password", "--password-stdin", "--admin"]) == 0
     assert "via verify-admin-password" in capsys.readouterr().out
@@ -189,15 +191,17 @@ def test_cli_validation_and_top_level_error_handling(
     assert "max-polls" in capsys.readouterr().err.lower()
 
     # Top-level KeyboardInterrupt (130), OSError (1), unexpected RuntimeError (1)
-    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(cli_device, "discover_devices", lambda **_kw: (_ for _ in ()).throw(KeyboardInterrupt()))
     assert cli.main(["discover"]) == 130
     assert "interrupted" in capsys.readouterr().err.lower()
 
-    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: (_ for _ in ()).throw(OSError("sysfs I/O failure")))
+    monkeypatch.setattr(
+        cli_device, "discover_devices", lambda **_kw: (_ for _ in ()).throw(OSError("sysfs I/O failure"))
+    )
     assert cli.main(["discover"]) == 1
     assert "sysfs I/O failure" in capsys.readouterr().err
 
-    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(cli_device, "discover_devices", lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
     assert cli.main(["discover"]) == 1
     assert "Unexpected error: boom" in capsys.readouterr().err
 
@@ -239,7 +243,7 @@ def test_cli_unlock_lock_json_and_failure_paths(
 
     # unlock failure (wrong password) closes transport and exits 1
     bad_mock = MockScsiTransport(device_path="/dev/sg2", expected_password=b"secret123")
-    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: bad_mock)
+    monkeypatch.setattr(cli_common, "_open_transport", lambda *_a, **_kw: bad_mock)
     monkeypatch.setattr(sys, "stdin", io.StringIO("wrong\n"))
     assert cli.main(["unlock", "/dev/sg2", "--mock", "--method", "password", "--password-stdin"]) == 1
     assert bad_mock.is_open is False
@@ -261,7 +265,7 @@ def test_cli_unlock_lock_json_and_failure_paths(
                 cdb, direction=direction, data_out=data_out, data_in_len=data_in_len, timeout_ms=timeout_ms
             )
 
-    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: _FailLogoutMock(device_path="/dev/sg2"))
+    monkeypatch.setattr(cli_common, "_open_transport", lambda *_a, **_kw: _FailLogoutMock(device_path="/dev/sg2"))
     assert cli.main(["lock", "/dev/sg2", "--mock", "--json"]) == 1
     fail_lock = json.loads(capsys.readouterr().out)
     assert fail_lock["locked"] is False
@@ -278,7 +282,7 @@ def test_cli_finger_poll_timeout_and_text_modes(
         t.finger_present = False
         return t
 
-    monkeypatch.setattr(cli, "_open_transport", _no_finger_mock)
+    monkeypatch.setattr(cli_common, "_open_transport", _no_finger_mock)
     assert cli.main(["finger", "detect", "/dev/sg2", "--mock", "--poll", "--max-polls", "2", "--interval", "0"]) == 1
     assert "NONE" in capsys.readouterr().out
 
@@ -304,7 +308,7 @@ def test_cli_finger_poll_timeout_and_text_modes(
         t.enrolled_fingers = []
         return t
 
-    monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: MockScsiTransport(device_path="/dev/sg2"))
+    monkeypatch.setattr(cli_common, "_open_transport", lambda *_a, **_kw: MockScsiTransport(device_path="/dev/sg2"))
     assert cli.main(["finger", "auth-status", "/dev/sg2", "--mock"]) == 0
     assert "VrfAuth: LOCKED" in capsys.readouterr().out
 
@@ -323,7 +327,7 @@ def test_cli_finger_poll_timeout_and_text_modes(
     del_json = json.loads(capsys.readouterr().out)
     assert del_json["deleted"] is True
 
-    monkeypatch.setattr(cli, "_open_transport", _empty_fingers_mock)
+    monkeypatch.setattr(cli_common, "_open_transport", _empty_fingers_mock)
     assert cli.main(["finger", "list", "/dev/sg2", "--mock"]) == 0
     assert "No enrolled fingerprints." in capsys.readouterr().out
 
@@ -381,7 +385,7 @@ def test_cli_timeout_handshake_propagation_and_discover_pyusb_fallback(
         ),
         sg_module_loaded=True,
     )
-    monkeypatch.setattr(cli, "discover_devices", lambda **_kw: [fake_usb_dev])
+    monkeypatch.setattr(cli_device, "discover_devices", lambda **_kw: [fake_usb_dev])
     assert cli.main(["discover", "--json"]) == 0
     disc_data = json.loads(capsys.readouterr().out)
     assert len(disc_data) == 1
