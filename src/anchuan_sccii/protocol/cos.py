@@ -120,6 +120,29 @@ def parse_cos_response(raw: bytes, *, strip_trailing_zeros: bool = True) -> CosR
     )
 
 
+def _execute_phase(
+    transport: ScsiTransport,
+    cdb: bytes,
+    *,
+    phase_label: str,
+    direction: DataDirection,
+    data_out: bytes = b"",
+    data_in_len: int = 0,
+) -> bytes:
+    resp = transport.execute(cdb, direction=direction, data_out=data_out, data_in_len=data_in_len)
+    if not resp.ok:
+        raise ScsiCommandError(
+            f"{phase_label} failed with SCSI status 0x{resp.status:02x}",
+            cdb=cdb,
+            status=resp.status,
+            sense=resp.sense,
+            sense_key=resp.sense_key,
+            asc=resp.asc,
+            ascq=resp.ascq,
+        )
+    return resp.data
+
+
 def send_cos_cmd(
     transport: ScsiTransport,
     cmd: bytes | CosApdu,
@@ -139,30 +162,17 @@ def send_cos_cmd(
         raise ProtocolError(f"COS response length must be 2..65535 bytes, got {resp_len}")
 
     cdb = build_cos_cdb()
-    write_resp = transport.execute(cdb, direction=DataDirection.OUT, data_out=payload)
-    if not write_resp.ok:
-        raise ScsiCommandError(
-            f"SendCosCmd phase 1 (OUT) failed with SCSI status 0x{write_resp.status:02x}",
-            cdb=cdb,
-            status=write_resp.status,
-            sense=write_resp.sense,
-            sense_key=write_resp.sense_key,
-            asc=write_resp.asc,
-            ascq=write_resp.ascq,
-        )
-
-    read_resp = transport.execute(cdb, direction=DataDirection.IN, data_in_len=resp_len)
-    if not read_resp.ok:
-        raise ScsiCommandError(
-            f"SendCosCmd phase 2 (IN) failed with SCSI status 0x{read_resp.status:02x}",
-            cdb=cdb,
-            status=read_resp.status,
-            sense=read_resp.sense,
-            sense_key=read_resp.sense_key,
-            asc=read_resp.asc,
-            ascq=read_resp.ascq,
-        )
-    return parse_cos_response(read_resp.data, strip_trailing_zeros=strip_trailing_zeros)
+    _execute_phase(
+        transport, cdb, phase_label="SendCosCmd phase 1 (OUT)", direction=DataDirection.OUT, data_out=payload
+    )
+    data = _execute_phase(
+        transport,
+        cdb,
+        phase_label="SendCosCmd phase 2 (IN)",
+        direction=DataDirection.IN,
+        data_in_len=resp_len,
+    )
+    return parse_cos_response(data, strip_trailing_zeros=strip_trailing_zeros)
 
 
 def execute_vendor_cmd(transport: ScsiTransport, payload: bytes, *, flag: int = 0) -> bytes:
@@ -175,27 +185,13 @@ def execute_vendor_cmd(transport: ScsiTransport, payload: bytes, *, flag: int = 
         raise ProtocolError("ExecuteCmd payload must not be empty.")
 
     cdb = build_execute_cmd_cdb(flag=flag)
-    write_resp = transport.execute(cdb, direction=DataDirection.OUT, data_out=payload)
-    if not write_resp.ok:
-        raise ScsiCommandError(
-            f"ExecuteCmd phase 1 (OUT) failed with SCSI status 0x{write_resp.status:02x}",
-            cdb=cdb,
-            status=write_resp.status,
-            sense=write_resp.sense,
-            sense_key=write_resp.sense_key,
-            asc=write_resp.asc,
-            ascq=write_resp.ascq,
-        )
-
-    read_resp = transport.execute(cdb, direction=DataDirection.IN, data_in_len=SECTOR_SIZE)
-    if not read_resp.ok:
-        raise ScsiCommandError(
-            f"ExecuteCmd phase 2 (IN) failed with SCSI status 0x{read_resp.status:02x}",
-            cdb=cdb,
-            status=read_resp.status,
-            sense=read_resp.sense,
-            sense_key=read_resp.sense_key,
-            asc=read_resp.asc,
-            ascq=read_resp.ascq,
-        )
-    return read_resp.data
+    _execute_phase(
+        transport, cdb, phase_label="ExecuteCmd phase 1 (OUT)", direction=DataDirection.OUT, data_out=payload
+    )
+    return _execute_phase(
+        transport,
+        cdb,
+        phase_label="ExecuteCmd phase 2 (IN)",
+        direction=DataDirection.IN,
+        data_in_len=SECTOR_SIZE,
+    )

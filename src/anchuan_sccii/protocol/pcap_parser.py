@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import mmap
 import struct
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -130,9 +131,10 @@ class ScsiTransaction:
         }
 
 
-def parse_usbpcap_bytes(raw: bytes, *, include_standard: bool = False) -> list[ScsiTransaction]:
-    """Scan raw capture bytes for 31-byte USBC CBW and 13-byte USBS CSW frames in O(N) time."""
+def parse_usbpcap_bytes(raw: bytes | mmap.mmap, *, include_standard: bool = False) -> list[ScsiTransaction]:
+    """Scan raw capture bytes or mmap buffer for 31-byte USBC CBW and 13-byte USBS CSW frames in O(N) time."""
     pos = 0
+    raw_len = len(raw)
     pending: dict[int, deque[int]] = {}  # tag -> FIFO queue of indices into transactions list
     transactions: list[ScsiTransaction] = []
 
@@ -154,7 +156,7 @@ def parse_usbpcap_bytes(raw: bytes, *, include_standard: bool = False) -> list[S
         else:
             idx = idx_cbw if idx_cbw <= idx_csw else idx_csw
 
-        if idx == idx_cbw and idx + CBW_SIZE <= len(raw):
+        if idx == idx_cbw and idx + CBW_SIZE <= raw_len:
             _sig, tag, xfer_len, flags, lun, cb_len = struct.unpack_from("<4sIIBBB", raw, idx)
             if 1 <= cb_len <= 16 and (flags & 0x7F) == 0 and lun < 16:
                 cdb = raw[idx + 15 : idx + 15 + cb_len]
@@ -177,24 +179,15 @@ def parse_usbpcap_bytes(raw: bytes, *, include_standard: bool = False) -> list[S
                 pos = idx + CBW_SIZE
             else:
                 pos = idx + 4
-        elif idx == idx_csw and idx + CSW_SIZE <= len(raw):
+        elif idx == idx_csw and idx + CSW_SIZE <= raw_len:
             _sig, tag, residue, status = struct.unpack_from("<4sIIB", raw, idx)
             if tag in pending and status <= 2:
                 queue = pending[tag]
                 tx_idx = queue.popleft()
                 if not queue:
                     del pending[tag]
-                old = transactions[tx_idx]
-                transactions[tx_idx] = ScsiTransaction(
-                    cbw_offset=old.cbw_offset,
-                    tag=old.tag,
-                    lun=old.lun,
-                    direction=old.direction,
-                    transfer_length=old.transfer_length,
-                    cdb=old.cdb,
-                    opcode=old.opcode,
-                    label=old.label,
-                    is_vendor=old.is_vendor,
+                transactions[tx_idx] = replace(
+                    transactions[tx_idx],
                     csw_offset=idx,
                     csw_status=status,
                     csw_residue=residue,
@@ -209,5 +202,9 @@ def parse_usbpcap_bytes(raw: bytes, *, include_standard: bool = False) -> list[S
 
 
 def parse_usbpcap_file(path: str | Path, *, include_standard: bool = False) -> list[ScsiTransaction]:
-    """Read a .pcapng or raw USB capture file and extract SCSI transactions."""
-    return parse_usbpcap_bytes(Path(path).read_bytes(), include_standard=include_standard)
+    """Read a .pcapng or raw USB capture file via zero-copy mmap and extract SCSI transactions."""
+    file_path = Path(path)
+    if file_path.stat().st_size == 0:
+        return []
+    with file_path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        return parse_usbpcap_bytes(mm, include_standard=include_standard)
