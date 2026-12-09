@@ -186,10 +186,12 @@ def test_decoded_biometric_lifecycle_and_sdk_opcodes() -> None:
 
     # 0xAB GetAuthChallenge, 0xAC WriteAuthBlock, 0xFF GetModuleInfo
     chal = get_auth_challenge(t)
-    assert chal.ok and len(chal.payload) == 16
+    assert chal.ok
+    assert len(chal.payload) == 16
     assert write_auth_block(t, b"\x55" * 256).ok
     info = get_module_info(t)
-    assert info.ok and info.payload == b"ANCHUAN-FP-MOD"
+    assert info.ok
+    assert info.payload == b"ANCHUAN-FP-MOD"
 
     # Validation checks
     with pytest.raises(ProtocolError, match="user_id"):
@@ -241,12 +243,14 @@ def test_calc_trans_key_and_auth_cdbs() -> None:
     assert t.execute(sk_cmd.cdb, direction=sk_cmd.direction, data_in_len=sk_cmd.data_in_len).ok
 
     ci_cmd = build_check_in_sd(b"x" * 32, flag=1)
-    assert ci_cmd.cdb[0:2] == b"\xfb\x22" and ci_cmd.cdb[6] == 0x00
+    assert ci_cmd.cdb[0:2] == b"\xfb\x22"
+    assert ci_cmd.cdb[6] == 0x00
     assert build_check_in_sd(b"x" * 32, flag=0).cdb[6] == 0x01
     assert t.execute(ci_cmd.cdb, direction=ci_cmd.direction, data_out=ci_cmd.data_out).ok
 
     sp_cmd = build_set_password(b"newpw")
-    assert sp_cmd.cdb[0:2] == b"\xfb\x23" and len(sp_cmd.data_out) == 512
+    assert sp_cmd.cdb[0:2] == b"\xfb\x23"
+    assert len(sp_cmd.data_out) == 512
     assert t.execute(sp_cmd.cdb, direction=sp_cmd.direction, data_out=sp_cmd.data_out).ok
 
 

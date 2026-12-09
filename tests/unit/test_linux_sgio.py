@@ -169,7 +169,7 @@ def test_linux_sgio_open_validation_and_error_paths(monkeypatch: pytest.MonkeyPa
     # Context manager, idempotent open, and non-EPERM ioctl error on /dev/sg2
     closed_fds: list[int] = []
     monkeypatch.setattr(os, "open", lambda _p, _f: 55)
-    monkeypatch.setattr(os, "close", lambda fd: closed_fds.append(fd))
+    monkeypatch.setattr(os, "close", closed_fds.append)
     monkeypatch.setattr(
         linux_sgio,
         "_sg_ioctl",

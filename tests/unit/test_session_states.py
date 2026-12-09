@@ -379,7 +379,8 @@ def test_session_error_exit_and_mock_edge_branches() -> None:
         upd_payload = b"\x05\x00\x00\x00\x00\x02\x00" + b"Bobby".ljust(16, b"\x00")
         assert m.execute(b"\xf8" + b"\x00" * 11, direction=DataDirection.OUT, data_out=upd_payload).ok
         assert m.execute(b"\xf8" + b"\x00" * 11, direction=DataDirection.IN, data_in_len=16).ok
-        assert m.enrolled_fingers[0][0] == 1 and m.enrolled_fingers[1][2].startswith(b"Bobby")
+        assert m.enrolled_fingers[0][0] == 1
+        assert m.enrolled_fingers[1][2].startswith(b"Bobby")
         # 0xFB CheckInSD with cdb[6] == 0x00 (does not auto-unlock)
         m.verify_checkin_proof = False
         assert m.execute(

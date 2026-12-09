@@ -287,7 +287,7 @@ def test_linux_sgio_open_erofs_fallback(monkeypatch: pytest.MonkeyPatch) -> None
 
     closed: list[int] = []
     monkeypatch.setattr(os, "open", fake_open)
-    monkeypatch.setattr(os, "close", lambda fd: closed.append(fd))
+    monkeypatch.setattr(os, "close", closed.append)
 
     transport = LinuxSgIoTransport("/dev/sr0")
     transport.open()

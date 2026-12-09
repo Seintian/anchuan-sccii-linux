@@ -150,7 +150,7 @@ def test_cli_remaining_edge_branches(
     absent_mock.finger_present = False
     monkeypatch.setattr(cli, "_open_transport", lambda *_a, **_kw: absent_mock)
     sleep_calls: list[float] = []
-    monkeypatch.setattr(time, "sleep", lambda s: sleep_calls.append(s))
+    monkeypatch.setattr(time, "sleep", sleep_calls.append)
     assert main(["finger", "enroll", "/dev/sg2", "--mock", "--poll", "--max-polls", "2", "--interval", "0"]) == 1
     assert sleep_calls == [0.0]
     assert "Timed out waiting for finger" in capsys.readouterr().err
