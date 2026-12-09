@@ -8,15 +8,21 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   dependabot:
     name: Evaluate & Auto-Merge Dependabot PR
     runs-on: ubuntu-latest
-    # Strictly gate execution to Dependabot pull requests only.
+    timeout-minutes: 5
+    # Strictly gate execution to Dependabot pull requests originating from this repository.
     # Never check out untrusted PR code in pull_request_target workflows.
     if: >-
       github.actor == 'dependabot[bot]' &&
-      github.event.pull_request.user.login == 'dependabot[bot]'
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.id == github.repository_id
 
     steps:
       - name: Fetch Dependabot metadata
@@ -30,8 +36,11 @@ jobs:
           PACKAGE_ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
           DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
           DEPENDENCY_TYPE: ${{ steps.metadata.outputs.dependency-type }}
+          DEPENDENCY_GROUP: ${{ steps.metadata.outputs.dependency-group }}
           UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
-          ALERT_STATE: ${{ steps.metadata.outputs.alert-state }}
+          PREVIOUS_VERSION: ${{ steps.metadata.outputs.previous-version }}
+          NEW_VERSION: ${{ steps.metadata.outputs.new-version }}
+          MAINTAINER_CHANGES: ${{ steps.metadata.outputs.maintainer-changes }}
         run: |
           {
             echo "### Dependabot PR Metadata"
@@ -41,14 +50,19 @@ jobs:
             echo "| Ecosystem | \`${PACKAGE_ECOSYSTEM}\` |"
             echo "| Dependencies | \`${DEPENDENCY_NAMES}\` |"
             echo "| Dependency Type | \`${DEPENDENCY_TYPE}\` |"
-            echo "| Update Type | \`${UPDATE_TYPE}\` |"
-            echo "| Alert State | \`${ALERT_STATE:-none}\` |"
+            echo "| Dependency Group | \`${DEPENDENCY_GROUP:-none}\` |"
+            echo "| Update Type | \`${UPDATE_TYPE:-unknown}\` |"
+            echo "| Version Change | \`${PREVIOUS_VERSION:-n/a}\` -> \`${NEW_VERSION:-n/a}\` |"
+            echo "| Maintainer Changes | \`${MAINTAINER_CHANGES:-false}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Approve and enable auto-merge for minor/patch updates
         if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+          steps.metadata.outputs.maintainer-changes != 'true' &&
+          (
+            steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+            steps.metadata.outputs.update-type == 'version-update:semver-minor'
+          )
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -56,7 +70,17 @@ jobs:
           gh pr review "$PR_URL" --approve
           gh pr merge --auto --squash "$PR_URL"
 
-      - name: Require manual review for major updates
-        if: steps.metadata.outputs.update-type == 'version-update:semver-major'
+      - name: Require manual review for maintainer changes
+        if: steps.metadata.outputs.maintainer-changes == 'true'
         run: |
-          echo "Major version update detected; skipping auto-merge so a maintainer can review breaking changes." >> "$GITHUB_STEP_SUMMARY"
+          echo "Maintainer change detected in dependency metadata; skipping auto-merge for supply-chain review." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Require manual review for major or unclassified updates
+        if: >-
+          steps.metadata.outputs.maintainer-changes != 'true' &&
+          steps.metadata.outputs.update-type != 'version-update:semver-patch' &&
+          steps.metadata.outputs.update-type != 'version-update:semver-minor'
+        env:
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+        run: |
+          echo "Update type '${UPDATE_TYPE:-unknown}' is not eligible for auto-merge; awaiting manual maintainer review." >> "$GITHUB_STEP_SUMMARY"
